@@ -1,7 +1,7 @@
 // 四栏呼出菜单：分组 | 频道 | 日期 | 节目单（过往节目可回看）
 import { KEY } from '../core/keys.js';
 import { epgStore } from '../core/epgStore.js';
-import { isCatchupAvailable } from '../core/catchup.js';
+import { isCatchupAvailable, hourSlots } from '../core/catchup.js';
 import { isFavorite, favVersion } from '../core/storage.js';
 import { fmtTime, fmtDayLabel, esc, logoHtml, isLogoFailed, markLogoFailed } from '../core/util.js';
 import { t, getLang, groupLabel } from '../core/i18n.js';
@@ -155,18 +155,30 @@ export class ChannelMenu {
     return DAY_OFFSETS[this.dayPos];
   }
 
+  // 当前频道某天的节目。该台没有 EPG 数据但源支持时移时，按整点切出时段兜底，
+  // 否则整列只剩「暂无节目单」，回看入口就跟着消失了。
+  _dayList(ch, off) {
+    const list = ch ? epgStore.getDayProgrammes(ch, off) : [];
+    if (list.length || !ch || !ch.catchup) return list;
+    return hourSlots(ch, off);
+  }
+
   _loadEpg() {
     const ch = this._curChannel();
     const off = this._curOffset();
-    this.epgList = ch ? epgStore.getDayProgrammes(ch, off) : [];
-    // 今天默认聚焦正在播放的节目，其它日期聚焦到首条
+    this.epgList = this._dayList(ch, off);
+    // 今天默认聚焦正在播放的节目，其它日期聚焦到首条；
+    // 兜底的整点时段没有「正在播」一条，今天聚焦最近的一个小时。
     let idx = 0;
-    if (off === 0) {
-      const now = Date.now();
-      const f = this.epgList.findIndex(
-        (p) => now >= p.start && now < (isNaN(p.stop) ? p.start + 3600000 : p.stop)
-      );
-      if (f >= 0) idx = f;
+    if (this.epgList.length) {
+      if (off === 0) {
+        const now = Date.now();
+        const f = this.epgList.findIndex(
+          (p) => now >= p.start && now < (isNaN(p.stop) ? p.start + 3600000 : p.stop)
+        );
+        if (f >= 0) idx = f;
+        else if (this.epgList[0].synthetic) idx = this.epgList.length - 1;
+      }
     }
     this.epgIdx = idx;
   }
@@ -203,7 +215,18 @@ export class ChannelMenu {
         <div class="cm-list" id="cm-epg-list"></div>
       </div>`;
     this._skeletonLang = getLang();
+    if (this._groupAnim) {
+      try { this._groupAnim.cancel(); } catch (e) {}
+      this._groupAnim = null;
+    }
     this._groupHtml = null;
+    this._groupAct = null;
+    this._groupFoc = null;
+    this._dateHtml = null;
+    this._dateAct = null;
+    this._dateFoc = null;
+    this._epgSig = null;
+    this._epgFoc = null;
     this._chanSig = null; // 骨架重建后频道列需强制重绘
     this._chanArr = null;
     this._paintedFoc = null;
@@ -221,23 +244,41 @@ export class ChannelMenu {
     }, true);
   }
 
+  // 分组列：内容（组名 + 台数）与焦点态分开。上下键只改两行的类，
+  // 不再整列 innerHTML 重建——那会把正在跑的跑马灯动画打断重来。
   _renderGroups() {
     const listEl = this.el.querySelector('#cm-group-list');
     if (listEl) {
       const html = this.groups
-        .map((grp, i) => {
-          const cls =
-            'cm-group-item' +
-            (i === this.groupIdx ? ' active' : '') +
-            (this.col === COL_GROUP && !this.settingsFocused && i === this.groupIdx ? ' focused' : '');
-          return `<div class="${cls}" data-role="group" data-idx="${i}"><span class="cm-gname"><span>${esc(groupLabel(grp.name))}</span></span><span class="badge">${grp.channels.length}</span></div>`;
-        })
+        .map(
+          (grp, i) =>
+            `<div class="cm-group-item" data-role="group" data-idx="${i}"><span class="cm-gname"><span>${esc(groupLabel(grp.name))}</span></span><span class="badge">${grp.channels.length}</span></div>`
+        )
         .join('');
-      // 内容没变就不重建：EPG 到达等重渲染不能把正在滚动的分组名打回开头
       if (html !== this._groupHtml) {
         this._groupHtml = html;
         listEl.innerHTML = html;
-        this._marqueeGroup(listEl);
+        this._groupAct = null;
+        this._groupFoc = null;
+      }
+      const items = listEl.children;
+      const set = (i, cls, on) => {
+        const n = i >= 0 && items[i];
+        if (n) n.classList.toggle(cls, on);
+      };
+      if (this._groupAct !== this.groupIdx) {
+        set(this._groupAct, 'active', false);
+        set(this.groupIdx, 'active', true);
+        this._groupAct = this.groupIdx;
+      }
+      const foc = this.col === COL_GROUP && !this.settingsFocused ? this.groupIdx : -1;
+      if (this._groupFoc !== foc) {
+        const prev = this._groupFoc;
+        set(prev, 'focused', false);
+        set(foc, 'focused', true);
+        this._groupFoc = foc;
+        this._stopGroupMarquee(prev >= 0 ? items[prev] : null);
+        if (foc >= 0) this._marqueeGroup(listEl);
       }
     }
     const setEl = this.el.querySelector('#cm-settings');
@@ -254,12 +295,26 @@ export class ChannelMenu {
     const total = GROUP_MARQUEE_HOLD * 2 + (over / GROUP_MARQUEE_SPEED) * 1000;
     const hold = GROUP_MARQUEE_HOLD / total;
     const end = 'translateX(' + -over + 'px)';
-    text.animate([
+    this._groupAnim = text.animate([
       { transform: 'translateX(0)', offset: 0 },
       { transform: 'translateX(0)', offset: hold },
       { transform: end, offset: 1 - hold },
       { transform: end, offset: 1 }
     ], { duration: total, iterations: Infinity });
+  }
+
+  // 焦点离开这一行：停掉动画并恢复省略号，否则它会带着旧动画继续跑
+  _stopGroupMarquee(item) {
+    if (this._groupAnim) {
+      try { this._groupAnim.cancel(); } catch (e) {}
+      this._groupAnim = null;
+    }
+    if (!item) return;
+    const box = item.querySelector('.cm-gname');
+    if (!box) return;
+    box.classList.remove('marquee');
+    const text = box.firstElementChild;
+    if (text) text.style.transform = '';
   }
 
   // 频道列（含 logo）：窗口化渲染——只画视口附近的行，几千个台的分组不再一次建几万个节点。
@@ -344,6 +399,11 @@ export class ChannelMenu {
   }
 
   // 鼠标滚轮/惯性滚动：rAF 合帧后按滚动位置重算窗口起点，start 没变就不重绘。
+  //
+  // 全列统一一个约定：scrollTop === winStart × 行高，窗口第一行就贴在视口顶。
+  // 这里原来还减 CHAN_OVERSCAN，跟键盘路径写下的 scrollTop 对不上：每次平移窗口
+  // 程序设一次 scrollTop 就会触发一次 scroll，把窗口再往前挪 5 行重画一遍，
+  // 白拆一次 DOM，下一键又判「焦点出视口」再挪回来——每步两遍绘制。
   _onChanScroll() {
     if (this._scrollRaf) return;
     this._scrollRaf = requestAnimationFrame(() => {
@@ -355,7 +415,8 @@ export class ChannelMenu {
   _syncChanWindow() {
     const listEl = this.el.querySelector('#cm-chan-list');
     if (!listEl || !this._chanArr || !this._chanArr.length) return;
-    let s = Math.round(listEl.scrollTop / CHAN_ROW_H) - CHAN_OVERSCAN;
+    // floor 而不是 round：向上滚动时宁可早一行重画，也不能让视口顶露出占位空白
+    let s = Math.floor(listEl.scrollTop / CHAN_ROW_H);
     s = Math.max(0, Math.min(s, this._chanArr.length - 1));
     if (s !== this._winStart) {
       this._winStart = s;
@@ -443,13 +504,31 @@ export class ChannelMenu {
 
     const dateListEl = this.el.querySelector('#cm-date-list');
     if (dateListEl) {
-      dateListEl.innerHTML = DAY_OFFSETS.map((off, i) => {
-        const cls =
-          'cm-date-item' +
-          (i === this.dayPos ? ' active' : '') +
-          (this.col === COL_DATE && i === this.dayPos ? ' focused' : '');
-        return `<div class="${cls}" data-role="day" data-idx="${i}">${fmtDayLabel(off)}</div>`;
-      }).join('');
+      const html = DAY_OFFSETS.map(
+        (off, i) => `<div class="cm-date-item" data-role="day" data-idx="${i}">${fmtDayLabel(off)}</div>`
+      ).join('');
+      if (html !== this._dateHtml) {
+        this._dateHtml = html;
+        dateListEl.innerHTML = html;
+        this._dateAct = null;
+        this._dateFoc = null;
+      }
+      const items = dateListEl.children;
+      const set = (i, cls, on) => {
+        const n = i >= 0 && items[i];
+        if (n) n.classList.toggle(cls, on);
+      };
+      if (this._dateAct !== this.dayPos) {
+        set(this._dateAct, 'active', false);
+        set(this.dayPos, 'active', true);
+        this._dateAct = this.dayPos;
+      }
+      const foc = this.col === COL_DATE ? this.dayPos : -1;
+      if (this._dateFoc !== foc) {
+        set(this._dateFoc, 'focused', false);
+        set(foc, 'focused', true);
+        this._dateFoc = foc;
+      }
     }
 
     const ch = this._curChannel();
@@ -470,21 +549,46 @@ export class ChannelMenu {
     }
     const epgListEl = this.el.querySelector('#cm-epg-list');
     if (!epgListEl) return;
-    const now = Date.now();
-    epgListEl.innerHTML = this.epgList.length
-      ? this.epgList
-          .map((p, i) => {
-            const playing = now >= p.start && now < (isNaN(p.stop) ? p.start + 3600000 : p.stop);
-            const canCatchup = isCatchupAvailable(ch, p, ch.catchupDays || 7);
-            const cls =
-              'cm-epg-item' +
-              (playing ? ' now' : '') +
-              (this.col === COL_EPG && i === this.epgIdx ? ' focused' : '');
-            const badge = canCatchup ? `<span class="catchup">${t('cm.catchup')}</span>` : '';
-            return `<div class="${cls}" data-role="epg" data-idx="${i}"><span class="t">${fmtTime(p.start)}</span><span class="p">${esc(p.title)}</span>${badge}</div>`;
-          })
-          .join('')
-      : `<div class="cm-epg-item"><span class="p" style="color:#808a94">${t('cm.noEpg')}</span></div>`;
+    // 节目行的内容只在换台/换日/EPG 到达/跨分钟（now 高亮）时变；键盘在节目列里
+    // 上下移动只改焦点，不必重建整列。逐条类名同理只动离开与进入的两行。
+    const n = this.epgList.length;
+    const sig = [
+      ch ? ch.key : '',
+      this._curOffset(),
+      getLang(),
+      epgStore.version,
+      n,
+      n ? this.epgList[0].start : 0,
+      n ? this.epgList[n - 1].start : 0,
+      Math.floor(Date.now() / 60000),
+      ch && ch.catchup ? 1 : 0
+    ].join('|');
+    if (sig !== this._epgSig) {
+      this._epgSig = sig;
+      const now = Date.now();
+      epgListEl.innerHTML = n
+        ? this.epgList
+            .map((p, i) => {
+              const playing = now >= p.start && now < (isNaN(p.stop) ? p.start + 3600000 : p.stop);
+              const canCatchup = isCatchupAvailable(ch, p, ch.catchupDays || 7);
+              const badge = canCatchup ? `<span class="catchup">${t('cm.catchup')}</span>` : '';
+              return `<div class="cm-epg-item${playing ? ' now' : ''}" data-role="epg" data-idx="${i}"><span class="t">${fmtTime(p.start)}</span><span class="p">${esc(p.title)}</span>${badge}</div>`;
+            })
+            .join('')
+        : `<div class="cm-epg-item"><span class="p" style="color:#808a94">${t('cm.noEpg')}</span></div>`;
+      this._epgFoc = null;
+    }
+    const foc = this.col === COL_EPG ? this.epgIdx : -1;
+    if (this._epgFoc !== foc) {
+      const items = epgListEl.children;
+      const set = (i, on) => {
+        const item = i >= 0 && items[i];
+        if (item) item.classList.toggle('focused', on);
+      };
+      set(this._epgFoc, false);
+      set(foc, true);
+      this._epgFoc = foc;
+    }
   }
 
   _scrollToFocused() {
@@ -512,7 +616,7 @@ export class ChannelMenu {
     if (!this.isOpen()) return;
     const ch = this._curChannel();
     const off = this._curOffset();
-    this.epgList = ch ? epgStore.getDayProgrammes(ch, off) : [];
+    this.epgList = this._dayList(ch, off);
     if (this.epgIdx >= this.epgList.length) this.epgIdx = Math.max(0, this.epgList.length - 1);
     this.render();
   }

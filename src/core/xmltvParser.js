@@ -58,6 +58,9 @@ export function parseXMLTV(xmlText) {
       title: textOf(el, 'title'),
       desc: textOf(el, 'desc')
     };
+    // 源端 archive 的节目 id：catchup="vod" 或 URL 里用 {catchup-id} 时靠它拼回看地址
+    const catchupId = el.getAttribute('catchup-id');
+    if (catchupId) item.catchupId = catchupId;
     if (isNaN(item.start)) continue;
     if (!programmes.has(channelId)) programmes.set(channelId, []);
     programmes.get(channelId).push(item);

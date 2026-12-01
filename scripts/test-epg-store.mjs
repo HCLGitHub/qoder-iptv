@@ -3,6 +3,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { epgStore as store } from '../src/core/epgStore.js';
+import { capEpgCache } from '../src/core/storage.js';
 import { diypDateStr } from '../src/core/diyp.js';
 import { EpgGuide } from '../src/ui/EpgGuide.js';
 
@@ -371,6 +372,38 @@ test('a successful empty day has a TTL, not an endless loaded marker or a failur
   assert.equal(store.version, version);
 });
 
+test('DIYP day loads keep at most four in flight and start queued ones as slots free up', async (t) => {
+  const f = fixture(t);
+  await store.load(SOURCE, 'diyp');
+  const chans = Array.from({ length: 6 }, (_, i) => ({ key: 'c' + i, name: 'C' + i, epgName: 'C' + i }));
+  for (const ch of chans) store.getDayProgrammes(ch);
+  await flush();
+  assert.equal(f.requests.length, 4, 'fifth and sixth wait for a free slot');
+  f.requests[0].json([row('08:00', '09:00', 'One')]);
+  await flush();
+  assert.equal(f.requests.length, 5, 'resolving one starts exactly one queued load');
+  f.requests[1].json([]);
+  f.requests[2].json([]);
+  await flush();
+  assert.equal(f.requests.length, 6, 'two more slots free two more loads, never beyond the cap');
+  assert.equal(store.pending.size, 3, 'still-pending set covers the remaining in-flight loads');
+});
+
+test('EPG cache key cap removes expired entries first, then the earliest deadline', (t) => {
+  const f = fixture(t);
+  const now = Date.now();
+  f.seed('diyp:a:1', [], now - 1000); // 已过期
+  f.seed('diyp:a:2', [], now + 5000);
+  f.seed('diyp:a:3', [], now + 9000);
+  f.seed('diyp:a:4', [], now + 1000);
+  assert.equal(capEpgCache(3), 1);
+  assert.equal(f.cached('diyp:a:1'), null, 'expired entry goes first');
+  assert.equal(capEpgCache(2), 1);
+  assert.equal(f.cached('diyp:a:4'), null, 'then the earliest deadline');
+  assert.notEqual(f.cached('diyp:a:3'), null);
+  assert.equal(capEpgCache(2), 0, 'under the cap nothing is touched');
+});
+
 test('normal reload reuses fresh cache; explicit manual force skips it and resets failure cooldown', async (t) => {
   const f = fixture(t);
   f.seed(cacheKey(), [programme(8, 'Cached')]);
@@ -511,7 +544,8 @@ test('guide refresh uses current channel/date, clamps missing focus, clears empt
   const { guide, nodes } = guideFixture(t);
   let list = [programme(7, 'A'), programme(8, 'B'), programme(9, 'C')];
   const query = t.mock.method(store, 'getDayProgrammes', () => list);
-  const other = { ...CHANNEL, key: 'other', name: 'Other', catchup: 'append' };
+  // 用不支持时移的频道：空 EPG 时才没有兜底时段，焦点应清零
+  const other = { ...CHANNEL, key: 'other', name: 'Other' };
   guide.open([CHANNEL, other], CHANNEL.key);
   guide.chanIdx = 1;
   guide.dayPos = 6;

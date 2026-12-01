@@ -4,7 +4,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parseM3U, renumberChannels } from '../src/core/m3uParser.js';
-import { buildCatchupUrl } from '../src/core/catchup.js';
+import { buildCatchupUrl, hourSlots, isCatchupAvailable } from '../src/core/catchup.js';
+import { parseXMLTV } from '../src/core/xmltvParser.js';
 import { epgStore as store } from '../src/core/epgStore.js';
 
 test('header-level catchup defaults apply to channels without their own attributes', () => {
@@ -87,6 +88,17 @@ test('tvg-shift merges from the first source that declares it', () => {
   assert.equal(channels[0].tvgShift, 3);
 });
 
+test('comma inside a quoted attribute does not truncate the channel title', () => {
+  const { channels } = parseM3U([
+    '#EXTM3U',
+    '#EXTINF:-1 group-title="电影,频道" tvg-name="星光,影视",星光影视',
+    'http://a.m3u8'
+  ].join('\n'));
+  assert.equal(channels[0].name, '星光影视');
+  assert.equal(channels[0].group, '电影,频道');
+  assert.equal(channels[0].epgName, '星光,影视');
+});
+
 function chan(chnoRaw) {
   return { chnoRaw, group: 'G' };
 }
@@ -166,4 +178,174 @@ test('catchup URLs use the source timeline (_epg), not the shifted display time'
     { start: base, stop: base + 3600000 }
   );
   assert.equal(plain, 'http://gw/live.m3u8?utc=' + base / 1000 + '&lutc=' + Math.floor(Date.now() / 1000));
+});
+
+test('hourly catch-up slots split a day without EPG into finished hours only', () => {
+  const now = new Date(2026, 8, 10, 14, 35, 0).getTime();
+  const ch = { catchup: 'append', catchupDays: 7 };
+  const today = hourSlots(ch, 0, now);
+  assert.equal(today.length, 14); // 00:00~13:00；14:35 尚未结束当前小时
+  assert.equal(today[0].title, '00:00 - 01:00');
+  assert.equal(today[today.length - 1].title, '13:00 - 14:00');
+  assert.ok(today.every((p) => p.synthetic));
+  assert.deepEqual(hourSlots({ name: 'no-catchup' }, 0, now), []); // 不支持时移就没有兜底
+  assert.deepEqual(hourSlots(ch, 1, now), []); // 未来日期没有可回看时段
+});
+
+test('archive and timeshift catch-up types append their documented query', () => {
+  const start = Date.UTC(2026, 8, 10, 0);
+  const prog = { start, stop: start + 3600000 };
+  assert.equal(
+    buildCatchupUrl({ url: 'http://gw/ch1/index.m3u8?token=t1', catchup: 'archive' }, prog),
+    'http://gw/ch1/index.m3u8?token=t1&archive=' + start / 1000 + '&archive_end=' + (start / 1000 + 3600)
+  );
+  assert.equal(
+    buildCatchupUrl({ url: 'http://gw/ch1/index.m3u8', catchup: 'timeshift' }, prog),
+    'http://gw/ch1/index.m3u8?timeshift=' + start / 1000 + '&timenow=' + Math.floor(Date.now() / 1000)
+  );
+});
+
+test('flussonic variants derive the fixed-window archive URL and keep the query', () => {
+  const start = Date.UTC(2026, 8, 10, 0);
+  const prog = { start, stop: start + 3600000 };
+  const s = start / 1000;
+  const d = 3600;
+  assert.equal(
+    buildCatchupUrl({ url: 'http://gw/ch4/index.m3u8?token=t1', catchup: 'flussonic' }, prog),
+    `http://gw/ch4/index-${s}-${d}.m3u8?token=t1`
+  );
+  assert.equal(
+    buildCatchupUrl({ url: 'http://gw/ch4/mono.m3u8', catchup: 'flussonic-hls' }, prog),
+    `http://gw/ch4/mono-${s}-${d}.m3u8`
+  );
+  assert.equal(
+    buildCatchupUrl({ url: 'http://gw/ch4/stream.mpd', catchup: 'flussonic-dash' }, prog),
+    `http://gw/ch4/archive-${s}-${d}.mpd`
+  );
+  assert.equal(
+    buildCatchupUrl({ url: 'http://gw/ch4/ch.ts', catchup: 'fs' }, prog),
+    `http://gw/ch4/archive-${s}-${d}.ts`
+  );
+  // 推导不出归档地址（裸流地址）时不生成坏链接
+  assert.equal(buildCatchupUrl({ url: 'http://gw/ch4/live', catchup: 'flussonic' }, prog), null);
+});
+
+test('catchup-correction shifts both ends and catchup-enable=0 disables the channel', () => {
+  const start = Date.UTC(2026, 8, 10, 0);
+  const prog = { start, stop: start + 3600000 };
+  const url = buildCatchupUrl(
+    { url: 'http://gw/live.m3u8', catchup: 'append', catchupCorrection: -2.5 },
+    prog
+  );
+  const shiftedStart = start / 1000 - 2.5 * 3600;
+  assert.equal(url, 'http://gw/live.m3u8?utc=' + shiftedStart + '&lutc=' + Math.floor(Date.now() / 1000));
+  assert.equal(
+    buildCatchupUrl({ url: 'http://gw/live.m3u8', catchup: 'append', catchupEnable: '0' }, prog),
+    null
+  );
+});
+
+test('catchup-time converts to days and merges with catchup-days by the larger value', () => {
+  const { channels } = parseM3U([
+    '#EXTM3U catchup="default"',
+    '#EXTINF:-1 group-title="G" catchup-time="7200",A',
+    'http://a.m3u8',
+    '#EXTINF:-1 group-title="G" catchup-days="1" catchup-time="43200",B',
+    'http://b.m3u8',
+    '#EXTINF:-1 group-title="G" catchup-enable="0",C',
+    'http://c.m3u8',
+    '#EXTINF:-1 group-title="G" catchup-enable="1",D',
+    'http://d.m3u8',
+    '#EXTINF:-1 group-title="G" catchup-correction="-2.5",E',
+    'http://e.m3u8'
+  ].join('\n'));
+  assert.equal(channels[0].catchupDays, 2 / 24);
+  assert.equal(channels[1].catchupDays, 1); // 两者取大：1 天 > 12 小时
+  assert.equal(channels[2].catchup, ''); // catchup-enable=0 关掉头部默认
+  assert.equal(channels[3].catchup, 'shift'); // 只开 enable 没类型 → shift
+  assert.equal(channels[4].catchupCorrection, -2.5);
+});
+
+test('catchup templates support ISO, duration dividers, date parts and the shift directive', () => {
+  const start = Date.UTC(2026, 8, 10, 0);
+  const prog = { start, stop: start + 3600000 };
+  const built = (source) => buildCatchupUrl(
+    { url: 'http://gw/live.m3u8', catchup: 'default', catchupSource: source },
+    prog
+  );
+  assert.equal(
+    built('http://gw/{start_iso}/{end_iso}?d={duration:60}&m=${durmin}'),
+    'http://gw/2026-09-10T00:00:00Z/2026-09-10T01:00:00Z?d=60&m=60'
+  );
+  const d = new Date(start);
+  const two = (n) => String(n).padStart(2, '0');
+  assert.equal(
+    built('http://gw/{Y}{m}{d}-{H}{M}'),
+    'http://gw/' + d.getFullYear() + two(d.getMonth() + 1) + two(d.getDate())
+      + '-' + two(d.getHours()) + two(d.getMinutes())
+  );
+  assert.equal(
+    built('?date={start-year}-{start-mon}-{start-day}&s={{shift:start:-5m}}'),
+    'http://gw/live.m3u8?date=2026-09-10&s='
+  );
+  // 平移应用在变量上：utc 变成 start-300
+  assert.equal(
+    buildCatchupUrl(
+      { url: 'http://gw/live.m3u8', catchup: 'default', catchupSource: '?u={{shift:start:-5m}}{utc}' },
+      prog
+    ),
+    'http://gw/live.m3u8?u=' + (start / 1000 - 300)
+  );
+});
+
+test('vod catch-up plays the programme catchup-id, and hides programmes without one', () => {
+  const start = Date.now() - 3600000;
+  const withId = { start, stop: start + 3600000, catchupId: 'http://gw/archive/p1.m3u8' };
+  assert.equal(buildCatchupUrl({ url: 'http://gw/live', catchup: 'vod' }, withId), withId.catchupId);
+  assert.equal(buildCatchupUrl({ url: 'http://gw/live', catchup: 'vod' }, { start, stop: start + 1, catchupId: 'p1' }), null);
+  assert.equal(buildCatchupUrl({ url: 'http://gw/live', catchup: 'vod' }, { start, stop: start + 1 }), null);
+  assert.equal(isCatchupAvailable({ catchup: 'vod' }, { start, stop: start + 1 }), false);
+  assert.equal(isCatchupAvailable({ catchup: 'vod' }, withId), true);
+  // 模板里用到 {catchup-id} 但节目没 id：不生成坏地址
+  assert.equal(
+    buildCatchupUrl({ url: 'http://gw/live', catchup: 'default', catchupSource: 'http://gw/{catchup-id}.m3u8' }, { start, stop: start + 1 }),
+    null
+  );
+});
+
+test('XMLTV programmes keep their catchup-id attribute', () => {
+  globalThis.DOMParser = class {
+    parseFromString() {
+      const node = (attrs) => ({
+        getAttribute: (k) => attrs[k] || '',
+        getElementsByTagName: () => []
+      });
+      return {
+        getElementsByTagName: (tag) => tag === 'programme' ? [node({
+          channel: 'c1', start: '20260910080000 +0000', stop: '20260910090000 +0000', 'catchup-id': 'p1'
+        })] : []
+      };
+    }
+  };
+  try {
+    const { programmes } = parseXMLTV('<tv/>');
+    assert.equal(programmes.get('c1')[0].catchupId, 'p1');
+  } finally {
+    delete globalThis.DOMParser;
+  }
+});
+
+test('hourly catch-up slots clamp to the shift window and keep hour boundaries', () => {
+  const now = new Date(2026, 8, 10, 14, 35, 0).getTime();
+  const oneHour = { catchup: 'append', catchupDays: 1 / 24 };
+  const s = hourSlots(oneHour, 0, now);
+  assert.equal(s.length, 1); // 只有 13:00~14:00 落在 1 小时窗口内
+  assert.equal(s[0].start, now - 60 * 60 * 1000); // 窗口起点 13:35，首段从窗口起点算
+  assert.equal(s[0].stop, new Date(2026, 8, 10, 14, 0, 0).getTime());
+  assert.equal(s[0].title, '13:35 - 14:00');
+  // 昨天：14:00 之前整段在窗口外，从 14:35 起按整点结束
+  const y = hourSlots({ catchup: 'append', catchupDays: 1 }, -1, now);
+  assert.equal(y.length, 10); // 14:35~24:00
+  assert.equal(y[0].start, now - 24 * 3600 * 1000);
+  assert.equal(y[y.length - 1].title, '23:00 - 00:00');
 });

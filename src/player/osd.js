@@ -29,6 +29,15 @@ function audioLabel(codec) {
   return c.length <= 8 ? codec.toUpperCase() : '';
 }
 
+// 清单 VIDEO-RANGE / 杜比视界 → 短标签。PQ 是 HDR10 的传递函数，统一显示 HDR。
+function rangeLabel(range) {
+  const r = String(range || '').toUpperCase();
+  if (r === 'DV') return 'DV';
+  if (r === 'PQ') return 'HDR';
+  if (r === 'HLG') return 'HLG';
+  return '';
+}
+
 // 视频编码串 → 简称（HEVC/H.264/AV1/VP9）；认不出返回空串
 function videoLabel(codec) {
   const c = String(codec || '').toLowerCase();
@@ -46,7 +55,7 @@ export class Osd {
     this.hideTimer = null;
     this.latTimer = null;
     this.getLatency = null; // 由外部注入：() => 落后直播的秒数，或 null
-    this.mediaInfo = null; // { width, height, videoCodec, audioCodec }
+    this.mediaInfo = null; // { width, height, videoCodec, audioCodec, videoRange, atmos }
   }
 
   // 画质/编码标签；信息未就绪时返回空串（不占位）
@@ -54,11 +63,14 @@ export class Osd {
     const mi = this.mediaInfo || {};
     const res = resLabel(mi.width, mi.height);
     const vid = videoLabel(mi.videoCodec);
+    const rng = rangeLabel(mi.videoRange);
     const aud = audioLabel(mi.audioCodec);
+    const audText = aud && mi.atmos ? aud + ' Atmos' : aud;
     let html = '';
     if (res) html += `<span class="osd-tag${res === '4K' ? ' tag-4k' : ''}">${esc(res)}</span>`;
     if (vid) html += `<span class="osd-tag tag-video">${esc(vid)}</span>`;
-    if (aud) html += `<span class="osd-tag tag-audio">${esc(aud)}</span>`;
+    if (rng) html += `<span class="osd-tag tag-hdr">${esc(rng)}</span>`;
+    if (audText) html += `<span class="osd-tag tag-audio">${esc(audText)}</span>`;
     return html;
   }
 

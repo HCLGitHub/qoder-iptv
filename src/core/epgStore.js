@@ -4,10 +4,16 @@
 import { fetchXMLTV } from './xmltvParser.js';
 import { fetchDiypDay, diypDateStr } from './diyp.js';
 import { getEpgCache, setEpgCache } from './storage.js';
+import { getGuideCache, putGuideCache } from './epgCache.js';
+import { redactUrl } from './util.js';
 
 const DAY_MS = 24 * 3600 * 1000;
 const CACHE_TTL = 6 * 3600 * 1000; // 6 小时
 const RETRY_DELAY = 60 * 1000; // 失败后最多冷却一分钟，由下一次查询触发重试
+// DIYP 按「频道×日期」发请求，频道列一滚动就可能同时冒出几十个待拉取项。
+// 电视的弱网络下并发拉满只会互相抢带宽、拖慢当前台的播放，这里限住同时在途的条数，
+// 其余的排队，按查询顺序先后发出。
+const DIYP_CONCURRENCY = 4;
 // tvg-shift 平移视图缓存上限：声明时移的源极少，超限整体清掉即可，不做事后逐条淘汰
 const SHIFTED_MAX = 500;
 
@@ -74,6 +80,8 @@ class EpgStore {
     this.loadedDays = new Map(); // 'name|YYYY-MM-DD' -> expire
     this.retryAfter = new Map(); // 'name|YYYY-MM-DD' -> 下一次允许重试的时间
     this.pending = new Map(); // 'name|date' -> Promise（去重）
+    this._dayQueue = []; // 等限额的 DIYP 拉取
+    this._dayActive = 0; // 在途的 DIYP 拉取数
     // tvg-shift 平移视图：'shift|key' -> { src, out }。以底层数组身份做失效——
     // _mergeDay/_ingestRaw 替换数组后视图自动重建，无需额外版本号。
     this._shifted = new Map();
@@ -93,6 +101,10 @@ class EpgStore {
     this.loadedDays.clear();
     this.retryAfter.clear();
     this.pending.clear();
+    // 排队中的拉取属于旧源/旧频道，直接作废；在途的那几个由各自的 loadId 校验兜住
+    const queued = this._dayQueue;
+    this._dayQueue = [];
+    for (const job of queued) job.reject(new Error('cleared'));
     this._shifted.clear();
     this._nameIndex = null;
     this.loaded = false;
@@ -122,7 +134,10 @@ class EpgStore {
 
   // ---------- XMLTV 全量 ----------
   async _loadXmltv(url, loadId) {
-    const cached = this._forceRefresh ? null : getEpgCache(url);
+    // 全量指南可能很大：优先读 IndexedDB（分块字符串），没有 IDB 的环境退回 localStorage。
+    // 兜底路径是同步返回，此时网络请求紧接着发出，与旧版时序一致。
+    let cached = this._forceRefresh ? null : getGuideCache(url);
+    if (cached && typeof cached.then === 'function') cached = await cached;
     if (cached && cached.expire > Date.now() && cached.data) {
       if (loadId !== this._loadId) return null;
       this._ingestRaw(cached.data);
@@ -141,7 +156,7 @@ class EpgStore {
       // x-tvg-url、或用户在源里手填了接口地址，都会走到这。改按 diyp 懒加载再试，
       // 比让整个节目单空着强。
       if (!programmes.size) {
-        console.warn('[EPG] 按 XMLTV 解析不出节目，改按 DIYP 接口使用:', url);
+        console.warn('[EPG] 按 XMLTV 解析不出节目，改按 DIYP 接口使用:', redactUrl(url));
         this.mode = 'diyp';
         this.loaded = true;
         this._scheduleUpdate();
@@ -156,7 +171,8 @@ class EpgStore {
         channels: Array.from(channels.values()),
         programmes: Array.from(programmes.entries())
       };
-      setEpgCache(url, raw, CACHE_TTL);
+      // 写穿缓存：不等 IDB 写完，也不让写入失败影响本次加载
+      putGuideCache(url, raw, CACHE_TTL);
       this._scheduleUpdate();
       return true;
     } catch (e) {
@@ -237,7 +253,7 @@ class EpgStore {
       return;
     }
 
-    const p = fetchDiypDay(sourceUrl, name, ds)
+    const p = this._limited(() => fetchDiypDay(sourceUrl, name, ds))
       .then((list) => {
         if (loadId !== this._loadId || this.pending.get(loadKey) !== p) return;
         this._mergeDay(name, ds, list);
@@ -253,6 +269,45 @@ class EpgStore {
         this.retryAfter.set(loadKey, Date.now() + RETRY_DELAY);
       });
     this.pending.set(loadKey, p);
+  }
+
+  // 在途数没到上限就直接发，否则排队；无论哪个分支，兑现时都归还名额并唤醒队列。
+  _limited(run) {
+    if (this._dayActive >= DIYP_CONCURRENCY) {
+      return new Promise((resolve, reject) => this._dayQueue.push({ run, resolve, reject }));
+    }
+    this._dayActive++;
+    const settle = (fn) => (v) => {
+      this._dayActive--;
+      this._drainDayQueue();
+      return fn(v);
+    };
+    let p;
+    try {
+      p = Promise.resolve(run());
+    } catch (e) {
+      p = Promise.reject(e);
+    }
+    return p.then(settle((v) => v), settle((e) => Promise.reject(e)));
+  }
+
+  _drainDayQueue() {
+    while (this._dayActive < DIYP_CONCURRENCY && this._dayQueue.length) {
+      const job = this._dayQueue.shift();
+      this._dayActive++;
+      const settle = (fn) => (v) => {
+        this._dayActive--;
+        this._drainDayQueue();
+        return fn(v);
+      };
+      let p;
+      try {
+        p = Promise.resolve(job.run());
+      } catch (e) {
+        p = Promise.reject(e);
+      }
+      p.then(settle(job.resolve), settle(job.reject));
+    }
   }
 
   _mergeDay(name, ds, list) {

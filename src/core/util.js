@@ -57,6 +57,48 @@ export function markLogoFailed(url) {
   if (url && failedLogos.size < FAILED_LOGO_MAX) failedLogos.add(url);
 }
 
+// 日志里的地址去掉查询串和锚点：私有源的账号/令牌几乎都在 ?token=... 里，
+// 控制台日志会被用户随手贴到反馈里，主机和路径足够定位问题。
+export function redactUrl(u) {
+  return String(u == null ? '' : u).replace(/[?#].*$/, '');
+}
+
+// 路由键：同一网关（协议+主机+路径首段目录）通常共用转码与切片策略。
+// 用来记住「这条路由上的原生起播不可靠」，不落到具体某个频道地址。
+// 首段是文件名（含点）时归到主机级；用 protocol//host 而不是 URL.origin：
+// udp://、rtmp:// 的 origin 是 "null"，会全部撞在一起。
+export function routeKey(url) {
+  try {
+    const u = new URL(String(url));
+    const first = u.pathname.split('/').filter(Boolean)[0] || '';
+    const dir = first && !first.includes('.') ? '/' + first : '';
+    return u.protocol + '//' + u.host + dir;
+  } catch (e) {
+    return '';
+  }
+}
+
+// 逐分片级别的诊断日志（预热命中/落片/超时这类，一片一行）。
+// 电视上看不到控制台，平时这些日志只是白占 I/O、把真正有用的行淹掉；
+// 排查时在 localStorage 里设 iptv:debug=1（或 ares-inspect 里执行一次）再复现即可。
+let debugFlag = null;
+export function debugOn() {
+  if (debugFlag === null) {
+    try {
+      debugFlag = localStorage.getItem('iptv:debug') === '1';
+    } catch (e) {
+      debugFlag = false;
+    }
+  }
+  return debugFlag;
+}
+
+export function dlog(msg) {
+  if (debugOn()) {
+    try { console.log(msg); } catch (e) {}
+  }
+}
+
 // 文字台标：西文/数字开头取首段（去掉连字符，如 CCTV-5+ → CCTV5+），否则取前两个字（湖南卫视 → 湖南）
 export function logoText(name) {
   const s = String(name || '').replace(/^[^\p{L}\p{N}]+/u, '');

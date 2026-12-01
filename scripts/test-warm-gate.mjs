@@ -135,6 +135,34 @@ test('首帧后缓冲薄时不预热；经过 3 秒也不能强制放行', (t) =
   assert.equal(jobs.length, 1);
 });
 
+test('isUltraHd 只认台名/地址标记与实测高度', (t) => {
+  const { player, video } = fixture(t);
+  assert.equal(player.isUltraHd(), false);
+  player.current.channel.name = '深圳卫视4K';
+  assert.equal(player.isUltraHd(), true);
+  player.current = { channel: { name: '普通台' }, url: 'https://example.test/2160p/live.m3u8' };
+  assert.equal(player.isUltraHd(), true);
+  player.current = { channel: { name: '普通台' }, url: 'https://example.test/live.m3u8' };
+  assert.equal(player.isUltraHd(), false);
+  video.videoHeight = 2160;
+  assert.equal(player.isUltraHd(), true);
+});
+
+test('4K 台封锁邻台预热，解除后按缓冲水位恢复', (t) => {
+  const { player, video, jobs, queue, ahead } = fixture(t);
+  player.current = { channel: { name: 'CCTV16 4K' }, url: 'https://example.test/4k/live.m3u8' };
+  player._warmPlaying = true;
+  player.setWarmBlocked(player.isUltraHd());
+  assert.equal(player._warmBlocked, true);
+  video.emit('playing');
+  queue();
+  ahead(10, 'playing');
+  assert.equal(jobs.length, 0);
+  assert.equal(player._warmHold, true);
+  player.setWarmBlocked(false);
+  assert.equal(jobs.length, 1);
+});
+
 test('结合分片时长和下载耗时确定高低水位，并采用滞回', (t) => {
   const { player, video, jobs, queue, ahead } = fixture(t);
   player._recordFragLoad(fragment(6, 2));
@@ -956,6 +984,25 @@ test('致命错误先销毁失败实例再切备用流，旧回调不能销毁�
   }
 });
 
+test('分片超单片上限只丢这一片，不拿 abort 冒充换台让路', async (t) => {
+  const { player, base } = fixture(t);
+  t.mock.method(globalThis, 'fetch', async () => ({
+    ok: true,
+    headers: { get: () => '0' }, // 不给 content-length，走流式读的上限判断
+    body: {
+      getReader: () => ({
+        read: async () => ({ done: false, value: new Uint8Array(64) }),
+        cancel: async () => {},
+        releaseLock() {}
+      })
+    }
+  }));
+  const ctl = new AbortController();
+  const buf = await player._warmWhole({ url: base + '/big.ts', slot: 0, chan: base + '/next.m3u8' }, ctl, 32);
+  assert.equal(buf, null);
+  assert.equal(ctl.signal.aborted, false, '超额度不是取消：控制器必须保持可用');
+});
+
 test('预热 Range 被取消后不进入整片回退，保留取消归因', async (t) => {
   const { player, base, ahead } = fixture(t);
   delete player._warmOne;
@@ -1166,6 +1213,8 @@ test('main 只按翻台方向登记邻台，不保留跨换台的串行回调', 
   const player = {
     current: {},
     holdWarm() {},
+    isUltraHd: () => false,
+    setWarmBlocked() {},
     prefetch: (url) => { calls.push(url); return first.promise; }
   };
   const context = vm.createContext({
@@ -1183,4 +1232,34 @@ test('main 只按翻台方向登记邻台，不保留跨换台的串行回调', 
   context.lastZapDir = -1;
   context.schedulePrefetch();
   assert.deepEqual(calls, ['0', '2']);
+});
+
+test('当前台是 4K 时不登记邻台并封锁预热，切回普通台解除', async () => {
+  const source = await readFile(new URL('../src/main.js', import.meta.url), 'utf8');
+  const start = source.indexOf('function schedulePrefetch()');
+  const end = source.indexOf('// 上一次翻台的方向', start);
+  assert.ok(start >= 0 && end > start);
+  const channels = [0, 1, 2].map((n) => ({ key: String(n), name: String(n), url: String(n) }));
+  const calls = [];
+  const blocked = [];
+  let uhd = true;
+  const player = {
+    current: {},
+    holdWarm() {},
+    setWarmBlocked(v) { blocked.push(v); },
+    isUltraHd: () => uhd,
+    prefetch: (url) => { calls.push(url); return Promise.resolve(); }
+  };
+  const context = vm.createContext({
+    player, app: { current: channels[1] }, zapOrder: () => channels,
+    lastZapDir: 1, console: { log() {} }
+  });
+  vm.runInContext(source.slice(start, end), context);
+  context.schedulePrefetch();
+  assert.deepEqual(calls, []);
+  assert.deepEqual(blocked, [true]);
+  uhd = false;
+  context.schedulePrefetch();
+  assert.deepEqual(calls, ['2', '0']);
+  assert.deepEqual(blocked, [true, false]);
 });

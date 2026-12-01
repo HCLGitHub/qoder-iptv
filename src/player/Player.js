@@ -1,7 +1,9 @@
 // 播放器：优先原生 <video>，HLS 不支持时回退 hls.js
 import Hls from 'hls.js';
 import { proxied, resolveMediaUrl } from '../core/net.js';
+import { redactUrl, dlog, routeKey } from '../core/util.js';
 import { rememberHeaders, headersFor, applyHeaders, withHeaders } from '../core/reqHeaders.js';
+import { probeTsStream } from '../core/tsProbe.js';
 import { t } from '../core/i18n.js';
 import { toHlsConfig, getTuning } from './tuning.js';
 import {
@@ -41,6 +43,17 @@ const CFG = {
   // 坏流会把 VMCU 打成 kernel panic，连 VO/HDMI 输出一起黑屏（实测 LG G5）。
   nativeBreaker: 2,
   nativeCacheMax: 128, // “需原生解码”地址记忆的上限（超量 LRU 淘汰最早的）
+  // 4K/HEVC 直连 TS 交原生解码前先抓首段验结构（见 core/tsProbe.js）：
+  // 错误页/非 TS 响应在解码器启动前就拦下，别拿视频通路试错。
+  // 探测自身超时/断网不判死，交原生按原逻辑报错，避免把慢启动的源误杀。
+  tsProbe: {
+    enabled: true,
+    bytes: 32768,
+    timeoutMs: 3000,
+    minPackets: 16,
+    syncRatio: 0.98,
+    teiRatio: 0.1
+  },
   prefetchCacheMax: 48, // 预热去重集合上限（超量 LRU 淘汰最早的）
   startup: {
     pollMs: 200,
@@ -198,7 +211,9 @@ async function readCapped(reader, cap, ctl, enabled) {
       }
       n += value.byteLength;
       if (n > cap) {
-        if (ctl) ctl.abort();
+        // 只丢这一片：finally 里会 cancel 掉 reader 把流断开。
+        // 不能在这里 abort 整个预热控制器——那会把「超额度」伪装成「换台让路」，
+        // 诊断角标记成 wa，还会把同一条队列里其它台的预热一起掐掉。
         return null;
       }
       parts.push(value);
@@ -236,20 +251,25 @@ export class Player {
     this.hls = null;
     this.mode = 'live'; // live | catchup
     this.current = null; // { channel, programme, url }
-    this.mediaInfo = { width: 0, height: 0, videoCodec: '', audioCodec: '' };
+    this.mediaInfo = { width: 0, height: 0, videoCodec: '', audioCodec: '', videoRange: '', atmos: false };
     this.onError = null;
     this.onStateChange = null;
     this.onMediaInfo = null; // 分辨率/编码信息变化（OSD 画质标签用）
     this.onNotice = null; // 非错误提示（如原生解码熔断后的降级通知）
     this._warmHold = true;
+    this._warmBlocked = false; // 4K 台由上层置位，整段封锁邻台预热（见 setWarmBlocked）
     this._nativeRetries = 0;
     this._nativeErrAt = 0;
     this._nativeReloadTimer = null;
+    this._probeCtrl = null; // 在途的起播前 TS 预检（换台/停止时掐掉）
     // 原生解码失败记账（会话级，不落盘）：
     //   _nativeBad   —— 这些地址在原生管线上解码失败过，本场不再交给原生
     //   _nativeFails —— 彻底失败的次数，到 CFG.nativeBreaker 就整体禁用原生
     // 坏流反复重启电视解码器会把视频输出通路（VO/HDMI）一起带走，见 _nativeMarkBad。
     this._nativeBad = new Set();
+    // 原生起播超时过的路由（网关级，会话内）：同网关其他台先交给 hls.js，
+    // 别再每换一台都白等一次原生看门狗。MSE 解不了 HEVC 时这张表不生效。
+    this._nativeTimeoutRoutes = new Set();
     this._nativeFails = 0;
     this._nativeOff = false;
     this._playedOnce = false;
@@ -498,7 +518,7 @@ export class Player {
     const map = {
       1: 'perr.aborted',
       2: 'perr.network',
-      3: 'perr.decode',
+      3: 'perr.srcBad',
       4: 'perr.srcUnsupported'
     };
     return t(map[e.code] || 'perr.generic');
@@ -534,7 +554,7 @@ export class Player {
   }
 
   _resetMediaInfo() {
-    this.mediaInfo = { width: 0, height: 0, videoCodec: '', audioCodec: '' };
+    this.mediaInfo = { width: 0, height: 0, videoCodec: '', audioCodec: '', videoRange: '', atmos: false };
     this._emitMediaInfo();
   }
 
@@ -623,6 +643,7 @@ export class Player {
   // 载入并播放一个地址
   _load(rawUrl, decoder = 'auto') {
     this._warmTuning = getTuning();
+    this._abortProbe(); // 上一次换台的预检还在路上就掐掉，别让它的结论落到新频道上
     this._clearStartup();
     clearTimeout(this._nativeReloadTimer);
     this._nativeReloadTimer = null;
@@ -650,7 +671,7 @@ export class Player {
     const isHls = /\.m3u8(\?|$)/i.test(rawUrl);
     // 原生被熔断、或这条地址原生解坏过：不再交给电视解码器。
     // 即使档位选了原生，m3u8 也改走 hls.js（MSE 解不了就报错换源，别拿电视的视频通路冒险）。
-    const nativeBlocked = !this._nativeAllowed(rawUrl);
+    const nativeBlocked = !this._nativeAllowed(rawUrl, this._isHeavyTarget());
     // 自动档默认走 hls.js（缓冲更厚、抗抖动更好）；只有确定 hls.js 走不通的地址
     // （历史回退过 / MSE 解不了 HEVC，见 _looksHevc）才直接交原生，省一轮黑屏等待。
     const preferNative =
@@ -689,14 +710,33 @@ export class Player {
         }
       }
       // 上一路是原生播放：先清掉原生 src 再新建实例
-      this.video.removeAttribute('src');
+      this._clearNativeSource();
       this._createHls(url);
+    } else if (!isHls && this._nativeBad && this._nativeBad.has(rawUrl)) {
+      // 直连 TS 流（udpxy 组播转单播）没有 hls.js 这条退路，原生是唯一管线。
+      // 这地址在本场已经解坏过：坏流每重起一次硬件解码，VMCU 固件就多一次 panic
+      // 的机会（见 _nativeMarkBad），不再碰。清掉播放器状态交给上层——有备用源就切，
+      // 没有就报错，都别让它原地再崩一次。
+      this._warmNote('v');
+      this.stop();
+      if (this.onError) this.onError(t('perr.srcBad'));
+    } else if (!isHls && this.mode === 'live' && CFG.tsProbe.enabled &&
+        this._isHeavyTarget() && /^https?:/i.test(rawUrl)) {
+      // 4K/HEVC 直连 TS 没有第二条管线，解码器一启动就直接吃这个源。
+      // 先抓首段确认真是可用 TS 再交过去（见 core/tsProbe.js）。
+      // 预检要等网络，期间先停掉上一路，别让旧频道的画面/声音继续留着。
+      this._activePath = '';
+      this._destroyHls();
+      this._clearNativeSource();
+      try { this.video.pause(); this.video.load(); } catch (e) {}
+      this._warmNote('v');
+      this._probeNative(rawUrl, url);
     } else {
       this._warmNote('v');
-      // 原生管线是 <video src>，请求由系统网络栈发出，JS 改不了头。
+      // 原生管线的请求由系统网络栈发出，JS 改不了头。
       // 依赖 Referer/UA 的源只能走 hls.js；这里留一行日志，免得排查时以为头生效了。
       if (headersFor(rawUrl)) {
-        try { console.log('[hdr] native path ignores headers: ' + rawUrl); } catch (e) {}
+        try { console.log('[hdr] native path ignores headers: ' + redactUrl(rawUrl)); } catch (e) {}
       }
       this._startNative(url);
     }
@@ -711,13 +751,78 @@ export class Player {
     if (this.mode === 'catchup' && this.rate !== 1) this._dropRate('native');
     this._activePath = 'native';
     this._phase = { t0, native: now, fallback };
-    this.video.removeAttribute('src');
-    this.video.preload = 'auto';
-    this.video.src = url;
-    this.video.load();
+    this._setNativeSource(url);
     this._watchStartup();
     if (fallback && this.onStateChange) this.onStateChange('nativefallback');
     this._tryPlay();
+  }
+
+  // 换台/停止时掐掉在途预检。预检 await 返回后按 _probeCtrl 身份判断这次结论是否还作数。
+  _abortProbe() {
+    if (!this._probeCtrl) return;
+    try { this._probeCtrl.abort(); } catch (e) {}
+    this._probeCtrl = null;
+  }
+
+  // 4K/HEVC 直连 TS 的起播预检：首段不是可用 TS 就按坏源处理，不启动硬件解码；
+  // 探测本身失败（超时/断网）不判死，照常交给原生管线按原逻辑报错。
+  async _probeNative(rawUrl, url) {
+    const ctrl = new AbortController();
+    this._probeCtrl = ctrl;
+    let r;
+    try {
+      r = await probeTsStream(url, { ...CFG.tsProbe, signal: ctrl.signal });
+    } catch (e) {
+      r = { ok: null, reason: 'error' };
+    }
+    if (this._probeCtrl !== ctrl) return; // 已换台/停止：这次预检作废
+    this._probeCtrl = null;
+    if (r.ok === false) {
+      try {
+        const ratio = r.ratio === undefined ? '' : ' sync=' + r.ratio.toFixed(2);
+        console.log('[probe] bad source, skip native: ' + redactUrl(rawUrl) + ' [' + r.reason + ratio + ']');
+      } catch (e) {}
+      this._nativeMarkBad(rawUrl);
+      this.stop();
+      if (this.onError) this.onError(t('perr.srcBad'));
+      return;
+    }
+    if (r.ok === null) {
+      try { console.log('[probe] inconclusive (' + r.reason + '), try native'); } catch (e) {}
+    }
+    this._startNative(url);
+  }
+
+  // 原生起播。HLS 清单改用 <source type="...;mediaOption=...">：不传时 LG 原生 HLS
+  // 默认停在 1080p、从低码率档起播（多款 LG 上的实测），传了才允许 ABR 升到 4K 并
+  // 按分辨率自适应切档。这只是放开档位上限，单档流/解码压力不变。
+  _setNativeSource(url) {
+    const v = this.video;
+    this._clearNativeSource();
+    v.preload = 'auto';
+    const doc = (v && v.ownerDocument) || (typeof document !== 'undefined' ? document : null);
+    const isHls = /\.m3u8(\?|$)/i.test(url) || /\.m3u8(\?|$)/i.test(this._rawUrl || '');
+    if (isHls && doc) {
+      const opt = { option: { adaptiveStreaming: {
+        maxWidth: 3840, maxHeight: 2160, adaptiveResolution: true, seamlessPlay: true
+      } } };
+      const s = doc.createElement('source');
+      s.setAttribute('src', url);
+      s.setAttribute('type', 'application/vnd.apple.mpegurl;mediaOption=' + encodeURI(JSON.stringify(opt)));
+      v.appendChild(s);
+    } else {
+      v.src = url;
+    }
+    v.load();
+  }
+
+  // 清掉原生 HLS 留下的 <source> 子节点：只 removeAttribute('src') 时，
+  // 随后任何一次 load() 都会回头选中残留的 <source> 把同一路流重新拉起来，
+  // 和马上要挂载的 hls.js 抢连接。
+  _clearNativeSource() {
+    const v = this.video;
+    v.removeAttribute('src');
+    while (v.firstChild) v.removeChild(v.firstChild);
   }
 
   // 按基类缓存生成的缓存加载器类。基类取自 hls.config.loader，hls.js 可能按配置
@@ -780,6 +885,45 @@ export class Player {
       this._destroyHls();
       if (this.onError) this.onError(message);
     };
+    // 回退原生要 _destroyHls()。在 hls.js 自己的事件回调栈里直接销毁它，
+    // 会把正在派发的事件/内部状态拆在半途（HLS 引擎是在回调返回后才收尾的）。
+    // 回退只差一个宏任务，放到栈外再做；这期间实例已失效或换了台就不动。
+    // fallback：回退没做成（本轮已退过/原生被熔断）时调用方要继续的收尾动作。
+    const deferNative = (reason, fallback) => {
+      if (this.hls !== hls) return;
+      // 回退这一轮已经没戏（已退过/原生熔断/没有可播地址）：没有销毁时机的问题，
+      // 需要报告的错误当场报告，不推迟一个宏任务
+      if (this._triedNativeFallback || !this._proxiedUrl || !this._nativeAllowed()) {
+        if (fallback) fallback();
+        return;
+      }
+      setTimeout(() => {
+        if (this.hls !== hls) return;
+        if (this._fallbackToNative(reason)) return;
+        if (fallback) fallback();
+      }, 0);
+    };
+    // 清单解析后按起播位置开跑。单独提出来是因为「先回退原生」的那条路
+    // 若回退没做成，还得回到这里把 hls.js 拉起来。
+    const startFromManifest = () => {
+      if (this.hls !== hls) return;
+      // 回看重载（换倍速/引擎回退）：直接从原来的内容位置开始取片，别从头拉一片再 seek
+      if (this.mode === 'catchup' && this._resumeAt > 0) {
+        this._aligned = true;
+        // 片头对齐会把续播点退回到片首（回看片常见 10s），换一次档就倒退一截；
+        // 这份配置只属于本实例，打上脏标记让下次载入重建，别带进直播。
+        hls.config.startOnSegmentBoundary = false;
+        this._tuningDirty = true;
+        hls.startLoad(this._resumeAt);
+        this._tryPlay();
+        return;
+      }
+      // 起播位置：优先落到「缓存里已经有的那一片」，没有就传 -1 让 hls.js 自己算
+      const pos = this._alignedStart(hls);
+      if (pos >= 0) this._aligned = true; // 已定位，下面那个补丁就不必再管了
+      hls.startLoad(pos);
+      this._tryPlay();
+    };
     // 回看倍速：引擎必须在 attachMedia 之前接管，它要替换这次用的 MediaSource
     let eng = null;
     if (this._wantEngine()) {
@@ -811,13 +955,16 @@ export class Player {
       // 「画面正常但没声音」（IPTV 的杜比 AC-3/E-AC-3 音轨最典型），
       // 所以只要沾上 codec 就交给原生管线重播一次——电视原生解码支持杜比。
       if (!data.fatal && /codec/i.test(data.details || '')) {
-        if (this._canNativeHls() && this._fallbackToNative('codec')) return;
+        if (this._canNativeHls()) { deferNative('codec'); return; }
       }
       if (data.fatal) {
         // 编码不被当前浏览器支持（如桌面 Chrome 无 H.265/HEVC 解码）
         if (data.details && /codec/i.test(data.details)) {
           // hls.js 经 MSE 无法解码该编码（多为 4K H.265/HEVC）→ 回退电视原生硬件解码
-          if (this._canNativeHls() && this._fallbackToNative('codec')) return;
+          if (this._canNativeHls()) {
+            deferNative('codec', () => fail(t('perr.hevcUnsupported')));
+            return;
+          }
           fail(t('perr.hevcUnsupported'));
           return;
         }
@@ -888,34 +1035,24 @@ export class Player {
     hls.on(Hls.Events.MANIFEST_PARSED, () => {
       if (this.hls !== hls) return;
       this._mark('manifest');
+      this._readManifestVideoInfo(hls);
       // 清单解析后若发现是 MSE 不支持的 HEVC（常见于 4K 频道），
       // 提前回退原生硬件解码，省去等报错的黑屏时间。
-      // 回退返回 false 表示这一轮已经回退过了，那就只能继续用 hls.js 往下走——
-      // 不能直接 return，否则 autoStartLoad 关着，谁都不去加载就成黑屏了。
+      // 回退挪到回调栈外（见 deferNative）：没退成（本轮已退过/原生被熔断）
+      // 必须回来把 hls.js 正常拉起来——autoStartLoad 关着，谁都不去加载就是黑屏。
       if (this._hevcNeedsNative(hls)) {
         this.mediaInfo.videoCodec = 'hevc'; // 原生解码拿不到 CODECS，这里据清单先标注
         this._emitMediaInfo();
-        if (this._fallbackToNative('hevc')) return;
+        deferNative('hevc', startFromManifest);
+        return;
       }
       // 音频编码 MSE 一个都放不出来（杜比等）→ 同样提前交给原生，
       // 免得先静音播一段再靠 ERROR 兜底回退。
-      if (this._audioNeedsNative(hls) && this._fallbackToNative('audio')) return;
-      // 回看重载（换倍速/引擎回退）：直接从原来的内容位置开始取片，别从头拉一片再 seek
-      if (this.mode === 'catchup' && this._resumeAt > 0) {
-        this._aligned = true;
-        // 片头对齐会把续播点退回到片首（回看片常见 10s），换一次档就倒退一截；
-        // 这份配置只属于本实例，打上脏标记让下次载入重建，别带进直播。
-        hls.config.startOnSegmentBoundary = false;
-        this._tuningDirty = true;
-        hls.startLoad(this._resumeAt);
-        this._tryPlay();
+      if (this._audioNeedsNative(hls)) {
+        deferNative('audio', startFromManifest);
         return;
       }
-      // 起播位置：优先落到「缓存里已经有的那一片」，没有就传 -1 让 hls.js 自己算
-      const pos = this._alignedStart(hls);
-      if (pos >= 0) this._aligned = true; // 已定位，下面那个补丁就不必再管了
-      hls.startLoad(pos);
-      this._tryPlay();
+      startFromManifest();
     });
     // 多码率源（master 清单）的起播对齐补在这里。
     //
@@ -1026,11 +1163,28 @@ export class Player {
     }
   }
 
-  // 这个地址还允许交给电视原生解码吗？原生出错过的地址、或熔断已打开都返回 false。
-  // 坏流每重起一次解码管线，VMCU 固件就多一次 panic 的机会（见 _nativeMarkBad）。
-  _nativeAllowed(url = this._rawUrl || this._proxiedUrl) {
-    if (this._nativeOff) return false;
-    return !(url && this._nativeBad && this._nativeBad.has(url));
+  // 这个地址还允许交给电视原生解码吗？原生出错过的地址一律拒绝。
+  // 全局熔断只拦普通台（它们还能退回 hls.js）；4K/HEVC 台没有第二条管线，
+  // 熔断连它们一起封杀的话这些台就只剩报错。坏流仍受坏账约束，每个地址至多再试一次。
+  // heavy 由调用方给出：预热时只有邻台地址、没有台名，默认只能按地址关键词判。
+  _nativeAllowed(url = this._rawUrl || this._proxiedUrl, heavy = this._isHeavyUrl(url)) {
+    if (url && this._nativeBad && this._nativeBad.has(url)) return false;
+    if (this._nativeOff && !heavy) return false;
+    return true;
+  }
+
+  // 地址里带 4K/UHD/2160/HEVC 关键词的“明显”高码率台地址。
+  // 只看入参本身，不看 this.current：预热时判断的是邻台，拿当前台来认会认错对象。
+  _isHeavyUrl(url) {
+    return /4k|8k|2160|uhd|hevc|h\.?265/i.test(String(url || ''));
+  }
+
+  // 当前载入的目标台是否 4K/HEVC（_load 时 this.current 已指向它）。
+  // 只看台名和地址：mediaInfo 刚被重置，video.videoHeight 还是上一个台的残留。
+  _isHeavyTarget() {
+    const name = (this.current && this.current.channel && this.current.channel.name) || '';
+    const url = this._rawUrl || this._proxiedUrl || '';
+    return /4k|8k|2160|uhd|hevc|h\.?265/i.test(String(url) + ' ' + name);
   }
 
   // 记住「这个地址在原生管线上解码失败过」，本场不再交给原生。
@@ -1103,6 +1257,9 @@ export class Player {
         !Hls.isSupported()) return false;
     // 两个方向共用回退标记，禁止原生 → hls.js → 原生循环。
     this._triedNativeFallback = true;
+    // 记到路由级：这个网关的原生起播不可靠，同网关的其他频道别再先试原生。
+    const route = routeKey(this._rawUrl);
+    if (route) boundedAdd(this._nativeTimeoutRoutes, route, CFG.nativeCacheMax);
     if (this._nativeUrls) this._nativeUrls.delete(this._rawUrl);
     this._abortWarm(null);
     this._destroyHls();
@@ -1110,7 +1267,7 @@ export class Player {
     this._playedOnce = false;
     this._activePath = 'hls';
     this._resetMediaInfo();
-    this.video.removeAttribute('src');
+    this._clearNativeSource();
     this.video.load();
     if (this.onStateChange) this.onStateChange('hlsfallback');
     this._createHls(this._proxiedUrl || this._rawUrl);
@@ -1152,6 +1309,9 @@ export class Player {
     if (!this._nativeAllowed(rawUrl)) return false; // 原生已被熔断/这条地址解坏过
     if (this._nativeUrls && this._nativeUrls.has(rawUrl)) return true;
     if (this._mseHevcOk()) return false; // MSE 解得了 → 交 hls.js，缓冲更厚更稳
+    // 同网关的原生起播超时过：MSE 可用时同样优先 hls.js，不再每台白等一轮看门狗
+    const route = routeKey(rawUrl);
+    if (route && this._nativeTimeoutRoutes && this._nativeTimeoutRoutes.has(route)) return false;
     const name = (this.current && this.current.channel && this.current.channel.name) || '';
     return /4k|8k|2160|uhd|hevc|h\.?265/i.test(name + ' ' + rawUrl);
   }
@@ -1205,6 +1365,33 @@ export class Player {
     }
   }
 
+  // 清单里的 HDR/Dolby Vision/Atmos 线索，写进 mediaInfo 供 OSD 显示。
+  // 回退原生解码后也保留：原生管线拿不到 VIDEO-RANGE，只有清单说得清。
+  // DV 要看 SUPPLEMENTAL-CODECS（dvh1/dvhe）——DV 流的 CODECS 平时写的是 hvc1。
+  _readManifestVideoInfo(hls) {
+    try {
+      let dv = false;
+      let range = '';
+      for (const l of (hls && hls.levels) || []) {
+        const attrs = (l && l.attrs) || {};
+        const codecs = String((l && (l.codecs || l.videoCodec)) || '');
+        const supp = String(attrs['SUPPLEMENTAL-CODECS'] || attrs['SUPPLEMENTAL_CODECS'] || '');
+        if (/dv(h1|he|av|a1|c1)/i.test(codecs + ' ' + supp)) dv = true;
+        const r = String((l && l.videoRange) || attrs['VIDEO-RANGE'] || '').toUpperCase();
+        if (!range && (r === 'PQ' || r === 'HLG')) range = r;
+      }
+      if (dv) this.mediaInfo.videoRange = 'DV';
+      else if (range) this.mediaInfo.videoRange = range;
+      for (const a of (hls && hls.audioTracks) || []) {
+        if (/\bJOC\b/i.test(String((a && a.channels) || ''))) {
+          this.mediaInfo.atmos = true;
+          break;
+        }
+      }
+      this._emitMediaInfo();
+    } catch (e) {}
+  }
+
   // 面板可能先保存额度、关闭面板后才重播；不能只看上次载入的设置。
   _warmEnabled() {
     return this._warmTuning.prefetchSegmentBytes > 0 && getTuning().prefetchSegmentBytes > 0;
@@ -1224,7 +1411,7 @@ export class Player {
     if (!rawUrl || !/\.m3u8(\?|$)/i.test(rawUrl)) {
       // 非 m3u8 地址走原生解码，没有分片概念，预热与所有 hls.js 调参都不适用
       this._warmNote('n');
-      try { console.log('[warm] skip (not m3u8) ' + rawUrl); } catch (e) {}
+      try { console.log('[warm] skip (not m3u8) ' + redactUrl(rawUrl)); } catch (e) {}
       return Promise.resolve();
     }
     if (!this._prefetched) this._prefetched = new Map();
@@ -1317,6 +1504,29 @@ export class Player {
     this._warmHold = true;
   }
 
+  // 当前台是不是 4K 档。只认可证明的信号：台名/地址带 4k/8k/2160/uhd 标记，
+  // 或播放器实测画面高度 ≥ 2000（原生管线解码后才知道）。
+  isUltraHd() {
+    const ch = this.current && this.current.channel;
+    const name = (ch && ch.name) || '';
+    const url = this._rawUrl || (ch && ch.url) || (this.current && this.current.url) || '';
+    if (/4k|8k|2160|uhd/i.test(name + ' ' + url)) return true;
+    const h = (this.mediaInfo && this.mediaInfo.height) || this.video.videoHeight || 0;
+    return h >= 2000;
+  }
+
+  // 4K 台期间整段封锁邻台预热：4K 单片 30~50MB，预热下载会和正在看的这路
+  // 抢同一条限速线路，卡顿代价远大于预热收益。不能复用 holdWarm()——那是
+  // 缓冲低水位的一次性暂停，缓冲恢复后 _updateWarmGate 会自动放行。
+  setWarmBlocked(blocked) {
+    const on = !!blocked;
+    if (this._warmBlocked === on) return;
+    this._warmBlocked = on;
+    // 解除后再等上层重新登记邻台；封锁时顺手掐掉已排队的旧邻台任务
+    if (on) this._abortWarm(null);
+    else this._pumpWarm();
+  }
+
   // 只计算包含播放头的连续区间，不能拿最后一段 end 跨过缓冲空洞算余量。
   // 原生管线未暴露 buffered 时保守返回 0，不用 seekable 或直播延迟冒充已下载缓冲。
   _bufferAhead() {
@@ -1383,7 +1593,7 @@ export class Player {
     const ahead = this._bufferAhead() / Math.max(1, v.playbackRate || 1);
     const playable = this.current && this.mode === 'live' && this._warmPlaying &&
       !v.paused && !v.ended && !v.seeking && !v.error && v.readyState >= 3;
-    const hold = !playable || (this._warmHold ? ahead < limits.resume : ahead < limits.hold);
+    const hold = this._warmBlocked || !playable || (this._warmHold ? ahead < limits.resume : ahead < limits.hold);
     if (hold !== this._warmHold) {
       this._warmHold = hold;
       this._logBuffer(hold ? 'warm-hold' : 'warm-resume');
@@ -1476,7 +1686,8 @@ export class Player {
       }
       try {
         console.log(
-          '[warm] pick ' + (from + 1) + '/' + segs.length + ' of ' + manifestUrl + ' -> ' + JSON.stringify(urls)
+          '[warm] pick ' + (from + 1) + '/' + segs.length + ' of ' + redactUrl(manifestUrl) +
+            ' -> ' + urls.map(redactUrl).join(' ')
         );
       } catch (e) {}
       this._queueWarm(urls, chan);
@@ -1656,7 +1867,7 @@ export class Player {
     if (this._noteOf(job.chan) === '0') this._warmNote('r', job.chan);
     // 预热自己的超时：卡住的请求必须放弃，否则整条队列永久堵在这一片上
     const watchdog = setTimeout(() => {
-      try { console.log('[warm] timeout ' + job.url); } catch (e) {}
+      dlog('[warm] timeout ' + redactUrl(job.url));
       try { if (ctl) ctl.abort(); } catch (e) {}
     }, WARM_LOAD_TIMEOUT);
     // 只在自己还是当前那一个的时候才收尾：被 _abortWarm 掐掉后，
@@ -1685,12 +1896,12 @@ export class Player {
             // 拿后续的半路数片去记会把估值抬高一倍，waitBudget 就会误判「它还剩很多」。
             if (job.slot === 0) noteWarmMs(ms);
             this._warmNote('k', job.chan); // 存进去了
-            try { console.log('[warm] stored ' + buf.byteLength + 'B ' + job.url); } catch (e) {}
+            dlog('[warm] stored ' + buf.byteLength + 'B ' + redactUrl(job.url));
           } else {
             // 这一片超上限就跳过它，但同频道后面的片照旧要试：片长不均时
             // 大的那片超了不代表下一片也超，而少存一片就可能整次落空。
             if (this._noteOf(job.chan) !== 'e') this._warmNote('b', job.chan); // 超上限
-            try { console.log('[warm] skip (over cap) ' + job.url); } catch (e) {}
+            dlog('[warm] skip (over cap) ' + redactUrl(job.url));
           }
           done();
         })
@@ -1746,7 +1957,7 @@ export class Player {
     checkWarmAbort(ctl, this._warmEnabled());
     if (res && res.buf) return res.buf;
     if (res && res.overCap) {
-      try { console.log('[warm] skip size >= ' + res.total + 'B > cap ' + cap + 'B ' + job.url); } catch (e) {}
+      dlog('[warm] skip size >= ' + res.total + 'B > cap ' + cap + 'B ' + redactUrl(job.url));
       return null;
     }
     return this._warmWhole(job, ctl, cap);
@@ -1770,7 +1981,7 @@ export class Player {
     }
     const len = parseInt(res.headers.get('content-length') || '0', 10);
     if (len > cap) {
-      try { console.log('[warm] skip ' + len + 'B > cap ' + cap + 'B ' + job.url); } catch (e) {}
+      dlog('[warm] skip ' + len + 'B > cap ' + cap + 'B ' + redactUrl(job.url));
       cancelWarmBody(res.body);
       return null;
     }
@@ -2008,6 +2219,7 @@ export class Player {
   }
 
   stop() {
+    this._abortProbe();
     this._abortWarm(null);
     this._resetRate();
     this._destroyHls();
@@ -2019,7 +2231,7 @@ export class Player {
     this._activePath = '';
     try {
       this.video.pause();
-      this.video.removeAttribute('src');
+      this._clearNativeSource();
       this.video.load();
     } catch (e) {}
   }

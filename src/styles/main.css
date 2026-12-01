@@ -103,6 +103,7 @@ body {
 }
 .osd .osd-tag.tag-4k { color: #f2d18b; border-color: rgba(242,209,139,0.3); background: rgba(242,209,139,0.1); }
 .osd .osd-tag.tag-video { color: #d4b8ed; border-color: rgba(212,184,237,0.3); background: rgba(212,184,237,0.1); }
+.osd .osd-tag.tag-hdr { color: #8fc7ff; border-color: rgba(143,199,255,0.3); background: rgba(143,199,255,0.1); }
 .osd .osd-tag.tag-audio { color: var(--ui-green); border-color: rgba(138,217,175,0.3); background: rgba(138,217,175,0.1); }
 .osd .osd-tag.tag-latency { color: #efb894; border-color: rgba(239,184,148,0.3); background: rgba(239,184,148,0.1); }
 .osd .osd-lat { display: flex; align-items: center; }

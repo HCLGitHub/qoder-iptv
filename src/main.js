@@ -16,7 +16,8 @@ import {
   getLastSourceIdx,
   setLastSourceIdx,
   getCatchupProbe,
-  setCatchupProbe
+  setCatchupProbe,
+  capEpgCache
 } from './core/storage.js';
 import { esc } from './core/util.js';
 import { t, setLang, getLang, groupLabel } from './core/i18n.js';
@@ -316,6 +317,14 @@ function schedulePrefetch() {
 function prefetchNeighbors() {
   const list = zapOrder();
   if (!list.length || !app.current) return;
+  // 当前台是 4K 时不预热邻台：4K 单片 30~50MB，预热下载和正在看的这路抢同一条
+  // 限速线路，画面卡顿的代价远大于邻台预热的收益。切到普通台时由这里解除。
+  const uhd = player.isUltraHd();
+  player.setWarmBlocked(uhd);
+  if (uhd) {
+    try { console.log('[warm] skip neighbours (4k current) ' + app.current.name); } catch (e) {}
+    return;
+  }
   const idx = list.findIndex((c) => c.key === app.current.key);
   if (idx < 0) return;
   const next = list[(idx + 1) % list.length];
@@ -465,6 +474,8 @@ async function loadSource(src) {
   app.source = src;
   // 立即使上一个源尚未完成的 XMLTV/DIYP 请求失效，不能让旧节目单写回新源。
   epgStore.clear();
+  // 换源是顺带收拾 EPG 缓存的好时机：没超上限时只是数一遍 key，不会去解析大对象
+  capEpgCache();
   loading(true);
   try {
     const { epgUrl, channels: parsed } = await fetchM3U(src.m3uUrl);
@@ -500,11 +511,26 @@ async function loadSource(src) {
     // 加载 EPG：只使用用户手填地址或 M3U 内的 url-tvg，不自动请求第三方节目数据。
     const finalEpg = src.epgUrl || epgUrl;
     const finalEpgType = src.epgType;
+    // 手填地址加载失败时退回 M3U 头部声明的地址：不少源头部的 url-tvg 是现成的，
+    // 别因为一个填错的地址就把整份节目单空着。头部地址不沿用用户填的类型，
+    // 交给 detectMode 按地址自行判断。
+    const fallbackEpg = src.epgUrl && epgUrl && epgUrl !== src.epgUrl ? epgUrl : '';
+    const epgFailed = () => {
+      if (!fallbackEpg) {
+        toast(t('toast.epgLoadFailed'));
+        return;
+      }
+      epgStore.load(fallbackEpg).then((ok2) => {
+        if (loadId !== sourceLoadId || ok2 == null) return;
+        if (ok2) refreshVisible();
+        else toast(t('toast.epgLoadFailed'));
+      });
+    };
     if (finalEpg) {
       epgStore.load(finalEpg, finalEpgType).then((ok) => {
         if (loadId !== sourceLoadId || ok == null) return;
         if (ok) refreshVisible();
-        else toast(t('toast.epgLoadFailed'));
+        else epgFailed();
       });
     }
 

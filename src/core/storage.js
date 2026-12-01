@@ -170,11 +170,55 @@ export function setLastSourceIdx(key, idx) {
 }
 
 // ---- EPG 缓存 ----
+// DIYP 是「频道×日期」一个 key，看过的台越多、翻的日期越多，key 涨得越快。
+// 只靠写满配额时的被动清理，会在配额耗尽那一刻连着清、连着重试；这里给个上限，
+// 平时只在写入后数一下 key（不解 JSON，开销近乎为零），超了再按到期时间清。
+const EPG_MAX_KEYS = 300;
+
+function epgKeyCount() {
+  try {
+    let n = 0;
+    for (const k of Object.keys(localStorage)) if (k.startsWith(NS + 'epg:')) n++;
+    return n;
+  } catch (e) {
+    return 0;
+  }
+}
+
+// key 数超过上限时：先删已过期的，还不够就从最早到期的开始删，保最新的那份。
+export function capEpgCache(max = EPG_MAX_KEYS) {
+  if (epgKeyCount() <= max) return 0;
+  const items = [];
+  try {
+    for (const k of Object.keys(localStorage)) {
+      if (!k.startsWith(NS + 'epg:')) continue;
+      let expire = 0;
+      try {
+        const v = JSON.parse(localStorage.getItem(k));
+        expire = (v && v.expire) || 0;
+      } catch (e) {}
+      items.push({ k, expire });
+    }
+  } catch (e) {
+    return 0;
+  }
+  items.sort((a, b) => a.expire - b.expire);
+  let n = 0;
+  while (items.length - n > max) {
+    try {
+      localStorage.removeItem(items[n].k);
+    } catch (e) {}
+    n++;
+  }
+  return n;
+}
+
 export function getEpgCache(url) {
   return read('epg:' + url, null);
 }
 export function setEpgCache(url, data, ttlMs) {
   write('epg:' + url, { data, expire: Date.now() + ttlMs });
+  capEpgCache();
 }
 export function clearEpgCache() {
   try {

@@ -1,19 +1,21 @@
 // 全屏 EPG 节目指南：日期切换 × 频道 × 节目，支持选中过往节目回看
 import { KEY } from '../core/keys.js';
 import { epgStore } from '../core/epgStore.js';
-import { isCatchupAvailable } from '../core/catchup.js';
+import { isCatchupAvailable, hourSlots } from '../core/catchup.js';
 import { fmtTime, fmtDayLabel, esc } from '../core/util.js';
 import { t, getLang } from '../core/i18n.js';
 
-// 日期范围：前 7 天 .. 今天 .. 后 2 天
-const DAY_OFFSETS = [-7, -6, -5, -4, -3, -2, -1, 0, 1, 2];
+// 日期范围与频道菜单保持一致：前 7 天 .. 今天 .. 后 4 天
+const DAY_OFFSETS = [];
+for (let i = -7; i <= 4; i++) DAY_OFFSETS.push(i);
+const TODAY_POS = DAY_OFFSETS.indexOf(0);
 
 export class EpgGuide {
   constructor(el) {
     this.el = el;
     this.channels = [];
     this.zone = 1; // 0=日期 1=频道 2=节目
-    this.dayPos = 7; // 指向 DAY_OFFSETS 中"今天"
+    this.dayPos = TODAY_POS; // 指向 DAY_OFFSETS 中"今天"
     this.chanIdx = 0;
     this.progIdx = 0;
     this.progList = [];
@@ -56,7 +58,7 @@ export class EpgGuide {
     // 保留有 EPG 匹配名的频道（DIYP 按名匹配，几乎都有）
     this.channels = channels.filter((c) => c.epgName || c.tvgId);
     if (!this.channels.length) this.channels = channels;
-    this.dayPos = 7;
+    this.dayPos = TODAY_POS;
     this.zone = 1;
     let idx = this.channels.findIndex((c) => c.key === currentKey);
     this.chanIdx = idx >= 0 ? idx : 0;
@@ -74,10 +76,21 @@ export class EpgGuide {
     return DAY_OFFSETS[this.dayPos];
   }
 
+  // 当前频道某天的节目；没有 EPG 但支持时移时按整点切时段兜底（见 hourSlots）
+  _dayList(ch, off) {
+    const list = ch ? epgStore.getDayProgrammes(ch, off) : [];
+    if (list.length || !ch || !ch.catchup) return list;
+    return hourSlots(ch, off);
+  }
+
   _loadProg() {
     const ch = this._curChannel();
-    this.progList = ch ? epgStore.getDayProgrammes(ch, this._curOffset()) : [];
-    this.progIdx = 0;
+    const off = this._curOffset();
+    this.progList = this._dayList(ch, off);
+    // 兜底的整点时段今天没有「正在播」一条，聚焦最近的一个小时
+    this.progIdx = off === 0 && this.progList.length && this.progList[0].synthetic
+      ? this.progList.length - 1
+      : 0;
   }
 
   // 异步 EPG 到达时重新查询当前频道/日期，按开始时间保留节目焦点，不切换导航区。
@@ -85,7 +98,7 @@ export class EpgGuide {
     if (!this.isOpen()) return;
     const focused = this.progList[this.progIdx];
     const ch = this._curChannel();
-    this.progList = ch ? epgStore.getDayProgrammes(ch, this._curOffset()) : [];
+    this.progList = this._dayList(ch, this._curOffset());
     const idx = focused ? this.progList.findIndex((p) => p.start === focused.start) : -1;
     const oldIdx = Number.isInteger(this.progIdx) ? this.progIdx : 0;
     this.progIdx = idx >= 0 ? idx : this.progList.length

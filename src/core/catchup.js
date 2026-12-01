@@ -1,30 +1,20 @@
 // 时移/回看（catchup）地址生成
 // 参考 Kodi PVR IPTV Simple / Tivimate 的 catchup-source 规范
-// 支持类型：default / append / shift / timeshift / flussonic / xc(xtream)
+// 支持类型：default / append / shift / archive / timeshift / flussonic(hls|dash|ts) / fs / vod / xc(xtream)
 import { proxied } from './net.js';
+import { fmtTime } from './util.js';
+
+const HOUR_MS = 3600 * 1000;
 
 // 两位补零
 function pad(n, len = 2) {
   return String(n).padStart(len, '0');
 }
 
-// 用 start（秒）构造时间分量（UTC）
-function timeParts(sec) {
+// 模板里的日期分量按电视本地时区渲染：国内 IPTV 的 playseek 等参数认本地时间
+function dateParts(sec) {
   const d = new Date(sec * 1000);
   return {
-    Y: d.getUTCFullYear(),
-    m: pad(d.getUTCMonth() + 1),
-    d: pad(d.getUTCDate()),
-    H: pad(d.getUTCHours()),
-    M: pad(d.getUTCMinutes()),
-    S: pad(d.getUTCSeconds())
-  };
-}
-
-// 按格式（如 YmdHMS）把某个 epoch 秒渲染成日期串，使用本地时区（国内 IPTV playseek 惯用本地/东八区时间）
-function fmtByPattern(sec, pattern) {
-  const d = new Date(sec * 1000);
-  const map = {
     Y: d.getFullYear(),
     m: pad(d.getMonth() + 1),
     d: pad(d.getDate()),
@@ -32,43 +22,102 @@ function fmtByPattern(sec, pattern) {
     M: pad(d.getMinutes()),
     S: pad(d.getSeconds())
   };
+}
+
+// 按格式（如 YmdHMS）把某个 epoch 秒渲染成日期串，使用本地时区
+function fmtByPattern(sec, pattern) {
+  const map = dateParts(sec);
   return pattern.replace(/[YmdHMS]/g, (c) => String(map[c]));
 }
 
-// 替换模板中的占位符，兼容 {token} 与 ${token}，并支持 {token:YmdHMS} 时间格式
-function replaceTokens(template, ctx) {
-  const secOf = (key) => {
-    const k = key.toLowerCase();
-    if (k === 'utc' || k === 'start' || k === 'timestamp') return ctx.start;
-    if (k === 'utcend' || k === 'end') return ctx.end;
-    if (k === 'lutc' || k === 'now') return ctx.now;
-    return null;
-  };
+// UTC ISO 形式：2026-01-02T03:04:05Z
+function isoOf(sec) {
+  return new Date(sec * 1000).toISOString().slice(0, 19) + 'Z';
+}
 
-  let out = template;
+// {duration:60} 里的除数：0 或非整数按 1 处理
+function divider(arg) {
+  const n = arg ? parseInt(arg, 10) : 1;
+  return Number.isInteger(n) && n > 0 ? n : 1;
+}
 
-  // {token} / ${token} / {token:FORMAT}
-  out = out.replace(
-    /\$?\{(utc|start|timestamp|utcend|end|lutc|now|offset|duration|catchup-id)(?::([^}]+))?\}/gi,
-    (full, key, fmt) => {
+// {{shift:start:-5m}} / {{shift:end:+10m}}：整体平移时间轴（含 duration/offset），只认第一处
+function applyShift(template, ctx) {
+  const re = /\{\{\s*shift\s*:\s*(start|end)\s*:\s*([+-]?\d+(?:\.\d+)?)\s*([smhd]?)s?\s*\}\}/gi;
+  const m = re.exec(template);
+  // 无论是否命中，指令本身都不能留在 URL 里
+  const cleaned = template.replace(/\{\{\s*shift[^}]*\}\}/gi, '');
+  if (!m) return { template: cleaned, ctx };
+  const unit = (m[3] || 's').toLowerCase();
+  const scale = unit === 'm' ? 60 : unit === 'h' ? 3600 : unit === 'd' ? 86400 : 1;
+  const delta = Math.round(parseFloat(m[2]) * scale);
+  const out = { ...ctx };
+  if (m[1].toLowerCase() === 'start') out.start += delta;
+  else out.end += delta;
+  out.duration = Math.max(0, out.end - out.start);
+  out.offset = Math.max(0, out.now - out.start);
+  return { template: cleaned, ctx: out };
+}
+
+// 替换模板中的占位符，兼容 {token} 与 ${token}
+// 支持 {token:YmdHMS} 时间格式、{duration:N} / {offset:N} 除数、ISO 形式、{start-year} 等分量
+export function replaceTokens(template, ctx) {
+  return template.replace(
+    /\$?\{([a-zA-Z_][\w-]*|[YmdHMS])(?::([^}]+))?\}/g,
+    (full, key, arg) => {
       const k = key.toLowerCase();
-      if (k === 'offset') return String(ctx.offset);
-      if (k === 'duration') return String(ctx.duration);
-      if (k === 'catchup-id') return String(ctx.catchupId || '');
-      const sec = secOf(k);
-      if (sec == null) return full;
-      return fmt ? fmtByPattern(sec, fmt) : String(sec);
+      const timeOf = (sec) => (arg ? fmtByPattern(sec, arg) : String(sec));
+      switch (k) {
+        case 'utc':
+        case 'start':
+        case 'timestamp':
+          return timeOf(ctx.start);
+        case 'utcend':
+        case 'end':
+          return timeOf(ctx.end);
+        case 'lutc':
+        case 'now':
+        case 'current_utc':
+          return timeOf(ctx.now);
+        case 'start_iso':
+          return isoOf(ctx.start);
+        case 'end_iso':
+          return isoOf(ctx.end);
+        case 'now_iso':
+          return isoOf(ctx.now);
+        case 'duration':
+          return String(Math.floor(ctx.duration / divider(arg)));
+        case 'durmin':
+          return String(Math.floor(ctx.duration / 60));
+        case 'offset':
+          return String(Math.max(0, Math.floor(ctx.offset / divider(arg))));
+        case 'catchup-id':
+          return String(ctx.catchupId || '');
+        case 'channel-id':
+          return encodeURIComponent(ctx.channelId || '');
+      }
+      // 单字母日期分量（大小写敏感）：基于 start
+      if (key.length === 1 && 'YmdHMS'.indexOf(key) >= 0) {
+        return String(dateParts(ctx.start)[key]);
+      }
+      // start-year / end-min 这类分量
+      const parts = /^(start|end)-(year|mon|day|hour|min|sec)$/i.exec(key);
+      if (parts) {
+        const sec = parts[1].toLowerCase() === 'end' ? ctx.end : ctx.start;
+        const d = new Date(sec * 1000);
+        const v = {
+          year: d.getFullYear(),
+          mon: pad(d.getMonth() + 1),
+          day: pad(d.getDate()),
+          hour: pad(d.getHours()),
+          min: pad(d.getMinutes()),
+          sec: pad(d.getSeconds())
+        }[parts[2].toLowerCase()];
+        return String(v);
+      }
+      return full;
     }
-  );
-
-  // 时间分量 {Y}{m}{d}{H}{M}{S}（基于 start，向后兼容）
-  const tp = timeParts(ctx.start);
-  out = out.replace(/\{(Y|m|d|H|M|S)\}/g, (full, key) => (key in tp ? String(tp[key]) : full));
-
-  // 清理剩余未识别的 ${...}
-  out = out.replace(/\$\{[^}]*\}/g, '');
-
-  return out;
+  ).replace(/\$\{[^}]*\}/g, '');
 }
 
 // 拼接 URL 参数（正确处理 ? 与 &）
@@ -76,6 +125,27 @@ function appendToUrl(url, query) {
   if (!query) return url;
   const q = query.replace(/^[?&]/, '');
   return url + (url.includes('?') ? '&' : '?') + q;
+}
+
+// Flussonic 的固定窗口归档地址：<name>-<from>-<duration>.<ext>，保留 query/fragment
+function flussonicUrl(url, start, duration, kind) {
+  let u;
+  try {
+    u = new URL(url);
+  } catch (e) {
+    return null;
+  }
+  const parts = u.pathname.split('/');
+  const file = parts.pop() || '';
+  const ext = (/\.([a-z0-9]+)$/i.exec(file) || [])[1]?.toLowerCase() || '';
+  let next = '';
+  if (kind === 'dash' || ext === 'mpd') next = `archive-${start}-${duration}.mpd`;
+  else if (kind === 'ts' || ext === 'ts' || /mpegts/i.test(file)) next = `archive-${start}-${duration}.ts`;
+  else if (ext === 'm3u8') next = `${file.replace(/\.m3u8$/i, '')}-${start}-${duration}.m3u8`;
+  if (!next) return null;
+  parts.push(next);
+  u.pathname = parts.join('/');
+  return u.href;
 }
 
 /**
@@ -86,75 +156,145 @@ function appendToUrl(url, query) {
  */
 export function isCatchupAvailable(channel, programme, defaultDays = 7) {
   if (!channel || !channel.catchup) return false;
+  if (channel.catchupEnable === '0') return false;
   if (!programme || isNaN(programme.start)) return false;
   const now = Date.now();
   if (programme.start >= now) return false; // 未来节目不可回看
+  // vod 型只认 XMLTV 里带 catchup-id 的节目；没有 id 又没模板时播不出来
+  if (String(channel.catchup).toLowerCase() === 'vod' && !channel.catchupSource && !programme.catchupId) {
+    return false;
+  }
   const days = channel.catchupDays > 0 ? channel.catchupDays : defaultDays;
   const windowStart = now - days * 24 * 3600 * 1000;
   return programme.start >= windowStart;
 }
 
 /**
+ * 没有 EPG 时的回看入口：把可回看窗口按整点切成时段。
+ * 只在频道支持时移时返回；只列已经结束的整点时段（当前小时及以后不算回看），
+ * 且夹在时移窗口内——窗口起点落在整点之间时，首段从窗口起点算起。
+ * dateOffset 与菜单日期栏一致（0=今天，-1=昨天…）。
+ * @returns {Array<{start:number, stop:number, title:string, synthetic:true}>}
+ */
+export function hourSlots(channel, dateOffset = 0, now = Date.now()) {
+  if (!channel || !channel.catchup || channel.catchupEnable === '0') return [];
+  const days = channel.catchupDays > 0 ? channel.catchupDays : 7;
+  const windowStart = now - days * 24 * HOUR_MS;
+  const day = new Date(now);
+  day.setHours(0, 0, 0, 0);
+  const dayStart = day.getTime() + dateOffset * 24 * HOUR_MS;
+  const out = [];
+  for (let h = 0; h < 24; h++) {
+    const start = dayStart + h * HOUR_MS;
+    const stop = start + HOUR_MS;
+    if (stop > now) break; // 未结束的时段不能回看
+    if (stop <= windowStart) continue; // 整段都在时移窗口之外
+    const from = Math.max(start, windowStart);
+    out.push({
+      start: from,
+      stop,
+      title: fmtTime(from) + ' - ' + fmtTime(stop),
+      synthetic: true
+    });
+  }
+  return out;
+}
+
+/**
  * 生成回看地址
- * @param {object} channel { url, catchup, catchupSource, tvgId }
- * @param {object} programme { start(ms), stop(ms) }
+ * @param {object} channel { url, catchup, catchupSource, catchupCorrection, catchupEnable, tvgId }
+ * @param {object} programme { start(ms), stop(ms), catchupId? }
  * @returns {string|null}
  */
 export function buildCatchupUrl(channel, programme) {
-  if (!channel || !programme) return null;
+  if (!channel || !programme || !channel.url) return null;
+  if (channel.catchupEnable === '0') return null;
   // tvg-shift 平移视图会把 _epg 指回原始节目：网关按它自己的时间轴认 utc 参数，
   // 这里必须用源时间，不能用界面显示用的平移时间。
   const raw = programme._epg || programme;
-  const startSec = Math.floor(raw.start / 1000);
+  // catchup-correction：源声明的整体时间修正（小时，可带小数，如 -2.5）
+  const corrSec = Math.round((parseFloat(channel.catchupCorrection) || 0) * 3600);
+  const startSec = Math.floor(raw.start / 1000) + corrSec;
   const rawStop = isNaN(raw.stop) ? raw.start + 3600000 : raw.stop;
-  const endSec = Math.floor(rawStop / 1000);
+  const endSec = Math.floor(rawStop / 1000) + corrSec;
   const nowSec = Math.floor(Date.now() / 1000);
-  const ctx = {
+  let ctx = {
     start: startSec,
     end: endSec,
     now: nowSec,
     duration: Math.max(0, endSec - startSec),
     offset: Math.max(0, nowSec - startSec),
-    catchupId: channel.tvgId || ''
+    catchupId: raw.catchupId || channel.tvgId || '',
+    channelId: channel.tvgId || channel.name || ''
   };
 
   const type = (channel.catchup || 'default').toLowerCase();
   const source = channel.catchupSource || '';
+  const hasVar = /\$?\{[^}]+\}/.test(source);
+  const shifted = applyShift(source, ctx);
+  ctx = shifted.ctx;
+  const tpl = shifted.template;
 
-  // 1) 有明确 catchup-source 模板：直接按模板生成
+  // URL 里用了 {catchup-id} 但节目没有 id：拼出来也是坏地址，直接判不可回看
+  if (/\$?\{\s*catchup-id\s*\}/i.test(tpl) && !ctx.catchupId) return null;
+
+  // 1) 有 catchup-source：先按旧语义处理，保持存量源兼容
   if (source) {
     // append 型：模板是要追加到直播 URL 后的参数串（安全处理 ? 与 &）
     if (type === 'append') {
-      return appendToUrl(channel.url, replaceTokens(source, ctx));
+      return appendToUrl(channel.url, replaceTokens(tpl, ctx));
     }
-    // 其它：模板本身是完整 URL（或相对参数）
-    const resolved = replaceTokens(source, ctx);
-    if (/^https?:\/\//i.test(resolved)) return resolved;
-    // 相对：拼到直播 URL
-    return channel.url + resolved;
+    // vod 型：模板生成地址；没模板时把节目的 catchup-id 当完整地址
+    if (type === 'vod') {
+      if (!hasVar && !source.includes('/')) {
+        return /^https?:\/\//i.test(ctx.catchupId) ? ctx.catchupId : null;
+      }
+      const r = replaceTokens(tpl, ctx);
+      if (/^https?:\/\//i.test(r)) return r;
+      return channel.url + r;
+    }
+    // 带变量的模板：本身是完整 URL，或相对串拼回直播地址
+    if (hasVar) {
+      const resolved = replaceTokens(tpl, ctx);
+      if (/^https?:\/\//i.test(resolved)) return resolved;
+      return channel.url + resolved;
+    }
+    // 无变量的 source：完整 URL 直接使用，相对串拼在直播地址后（旧行为）
+    if (/^https?:\/\//i.test(source)) return source;
+    return channel.url + source;
   }
 
   // 2) 无模板，按类型走默认规则
   switch (type) {
+    case 'archive':
+      return appendToUrl(channel.url, `archive=${ctx.start}&archive_end=${ctx.end}`);
+
+    case 'timeshift':
+      return appendToUrl(channel.url, `timeshift=${ctx.start}&timenow=${ctx.now}`);
+
     case 'append':
     case 'default':
     case 'shift':
-    case 'timeshift':
       return appendToUrl(channel.url, `utc=${ctx.start}&lutc=${ctx.now}`);
 
-    case 'flussonic': {
-      // 常见 Flussonic：.../index.m3u8 -> .../index-{start}-{duration}.m3u8
-      const url = channel.url;
-      if (/\.m3u8(\?|$)/i.test(url)) {
-        return url.replace(/\/[^/]*\.m3u8/i, `/index-${ctx.start}-${ctx.duration}.m3u8`);
-      }
-      // mpegts：追加参数
-      return appendToUrl(url, `archive=${ctx.start}&duration=${ctx.duration}`);
-    }
+    case 'flussonic':
+    case 'flussonic-hls':
+      return flussonicUrl(channel.url, ctx.start, ctx.duration, 'hls');
+
+    case 'flussonic-dash':
+      return flussonicUrl(channel.url, ctx.start, ctx.duration, 'dash');
+
+    case 'flussonic-ts':
+    case 'fs':
+      return flussonicUrl(channel.url, ctx.start, ctx.duration, 'ts');
+
+    case 'vod':
+      // 无模板的 vod 只认节目自带的 catchup-id（必须是完整地址）
+      return /^https?:\/\//i.test(ctx.catchupId) ? ctx.catchupId : null;
 
     case 'xc':
     case 'xtream': {
-      // Xtream Codes：/streaming/timeshift.php?...；此处无凭据信息，退化为参数追加
+      // 没有 Xtream 账号目录时无法拼 timeshift.php，退化为参数追加
       return appendToUrl(channel.url, `utc=${ctx.start}&lutc=${ctx.now}`);
     }
 
@@ -374,5 +514,3 @@ export async function probeCatchup(liveUrl, opts = {}) {
 
   return done({ ...hit, catchupDays: days });
 }
-
-export { replaceTokens };

@@ -5,6 +5,7 @@ import vm from 'node:vm';
 import Hls from 'hls.js';
 import { Player } from '../src/player/Player.js';
 import { NetSpeed } from '../src/ui/NetSpeed.js';
+import { StatusBar } from '../src/ui/StatusBar.js';
 import { setLang } from '../src/core/i18n.js';
 
 const flush = () => new Promise((resolve) => setImmediate(resolve));
@@ -179,6 +180,9 @@ test('原生解码连续两次彻底失败后本场熔断并只提示一次', (t
   assert.equal(player._fallbackToNative('media'), false, '熔断后不再回退原生');
   assert.equal(player._willUseNative('https://example.test/other.m3u8'), false);
   assert.equal(player._looksHevc('https://example.test/other.m3u8'), false);
+  // 4K/HEVC 台没有 hls.js 退路：熔断不封杀它们，否则这些台只剩报错；坏账地址依旧拒绝
+  assert.equal(player._nativeAllowed('https://example.test/4k.m3u8'), true, '熔断不封杀 4K 地址');
+  assert.equal(player._nativeAllowed(player.current.url, true), false, '坏账地址依旧拒绝');
   video.error = null;
 });
 
@@ -368,6 +372,34 @@ test('网速角标在尚未playing时显示起播诊断，支持中英文和清�
   player.stop();
   badge.reset();
   assert.doesNotMatch(el.innerHTML, /Buffered|Moving|Data/);
+});
+
+test('状态栏每秒只更新时钟，不重建整条结构', () => {
+  let html = '';
+  let writes = 0;
+  let clockText = '';
+  const clock = {
+    get textContent() { return clockText; },
+    set textContent(v) { clockText = v; }
+  };
+  const el = {
+    get innerHTML() { return html; },
+    set innerHTML(v) { html = v; writes++; },
+    querySelector: (sel) => (sel === '.sb-clock' ? clock : null),
+    classList: { add() {}, remove() {}, contains: () => false }
+  };
+  const bar = new StatusBar(el);
+  bar.setSource('测试源', 12);
+  bar._render();
+  assert.equal(writes, 1);
+  assert.match(html, /测试源/);
+  bar._render();
+  assert.equal(writes, 1); // 时间前进也只改时钟文本
+  assert.match(clockText, /^\d{2}:\d{2}:\d{2}$/);
+  bar.setSource('另一个源', 5);
+  bar._render();
+  assert.equal(writes, 2);
+  assert.match(html, /另一个源/);
 });
 
 function nativeFixture(t) {

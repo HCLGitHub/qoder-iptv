@@ -13,6 +13,18 @@ function parseAttrs(line) {
   return attrs;
 }
 
+// 找第一个引号外的逗号：属性值里可能出现逗号（group-title="电影,频道"），
+// 直接 indexOf(',') 会把属性串当标题、把台名截掉
+function titleCommaIndex(line) {
+  let quoted = false;
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    if (c === '"') quoted = !quoted;
+    else if (c === ',' && !quoted) return i;
+  }
+  return -1;
+}
+
 // M3U 中频道、台标和 EPG 地址都可能写成相对路径。
 // 无基准地址或 URL 不合法时保留原值，避免破坏 udp://、rtmp:// 等特殊协议。
 function resolveReference(value, baseUrl) {
@@ -28,18 +40,34 @@ function resolveReference(value, baseUrl) {
 // 从 #EXTM3U 头解析默认 EPG 地址与全表回看默认值。
 // 头部级属性是部分自建源（Xtream 转 M3U 等）的写法：回看参数只写一遍，
 // 频道条目上不再重复。频道级声明优先于头部默认。
+// catchup-days 与 catchup-time（秒）同时声明时取较大者；catchup-time 换算成小数天
+function catchupDaysOf(days, timeSec) {
+  const byTime = timeSec > 0 ? timeSec / 86400 : 0;
+  return Math.max(days, byTime);
+}
+
+function catchupCorrectionOf(raw) {
+  const n = parseFloat(raw);
+  return Number.isFinite(n) ? n : 0;
+}
+
 function parseHeader(headerLine, baseUrl) {
   const attrs = parseAttrs(headerLine);
   const url = attrs['url-tvg'] || attrs['x-tvg-url'] || '';
   // 可能是逗号分隔的多个地址，取第一个
   const epgUrl = resolveReference(url.split(',')[0], baseUrl);
-  const days = parseInt(attrs['catchup-days'] || attrs['tvg-rec'] || '0', 10) || 0;
+  const days = catchupDaysOf(
+    parseInt(attrs['catchup-days'] || attrs['tvg-rec'] || '0', 10) || 0,
+    parseInt(attrs['catchup-time'], 10) || 0
+  );
   const shift = parseInt(attrs['tvg-shift'], 10);
   return {
     epgUrl,
     catchup: attrs['catchup'] || attrs['catchup-type'] || '',
     catchupSource: attrs['catchup-source'] || '',
     catchupDays: days,
+    catchupCorrection: catchupCorrectionOf(attrs['catchup-correction']),
+    catchupEnable: attrs['catchup-enable'] || '',
     tvgShift: Number.isNaN(shift) ? 0 : shift
   };
 }
@@ -68,25 +96,38 @@ export function parseM3U(text, baseUrl = '') {
     if (line.startsWith('#EXTINF')) {
       const attrs = parseAttrs(line);
       // 逗号之后是频道显示名
-      const commaIdx = line.indexOf(',');
+      const commaIdx = titleCommaIndex(line);
       const title = commaIdx >= 0 ? line.slice(commaIdx + 1).trim() : '';
       const tvgName = attrs['tvg-name'] || '';
       // 回看天数：频道级 catchup-days > tvg-rec > timeshift（旧别名，兼容存量源）> 头部默认。
       // 写了天数但没写类型时视为 default 型（与既有 timeshift 行为一致）。
       const catchupType = attrs['catchup'] || attrs['catchup-type'] || '';
-      const catchupDays =
-        parseInt(attrs['catchup-days'] || attrs['tvg-rec'] || attrs['timeshift'] || '0', 10) ||
-        hdr.catchupDays || 0;
+      const ownDays = catchupDaysOf(
+        parseInt(attrs['catchup-days'] || attrs['tvg-rec'] || attrs['timeshift'] || '0', 10) || 0,
+        parseInt(attrs['catchup-time'], 10) || 0
+      );
+      const catchupDays = ownDays || hdr.catchupDays || 0;
+      const catchupSource = attrs['catchup-source'] || hdr.catchupSource || '';
+      const catchupEnable = attrs['catchup-enable'] !== undefined
+        ? attrs['catchup-enable'] : hdr.catchupEnable;
       const shift = parseInt(attrs['tvg-shift'], 10);
+      // catchup-enable=1 给频道开归档；没写类型和模板时按 shift 处理
+      let catchup = catchupType;
+      if (!catchup && catchupEnable === '1') catchup = catchupSource ? '' : 'shift';
+      if (!catchup && catchupDays > 0) catchup = 'default';
+      if (catchupEnable === '0') catchup = '';
       pending = {
         tvgId: attrs['tvg-id'] || '',
         title: title || tvgName || '未命名',
         tvgName,
         logo: resolveReference(attrs['tvg-logo'], baseUrl),
         group: attrs['group-title'] || '未分组',
-        catchup: catchupType || (catchupDays > 0 ? 'default' : ''),
-        catchupSource: attrs['catchup-source'] || hdr.catchupSource || '',
+        catchup,
+        catchupSource,
         catchupDays,
+        catchupCorrection: attrs['catchup-correction'] !== undefined
+          ? catchupCorrectionOf(attrs['catchup-correction']) : hdr.catchupCorrection,
+        catchupEnable,
         tvgShift: Number.isNaN(shift) ? hdr.tvgShift : shift,
         chnoRaw: parseInt(attrs['tvg-chno'], 10) || 0,
         headers: {}
@@ -128,6 +169,8 @@ export function applyActiveSource(ch) {
   ch.catchup = s.catchup;
   ch.catchupSource = s.catchupSource;
   ch.catchupDays = s.catchupDays;
+  ch.catchupCorrection = s.catchupCorrection || 0;
+  ch.catchupEnable = s.catchupEnable !== undefined ? s.catchupEnable : (ch.catchupEnable || '');
   ch.headers = s.headers;
   if (s.logo) ch.logo = s.logo;
 }
@@ -145,6 +188,8 @@ function groupByName(raws) {
       catchup: r.catchup,
       catchupSource: r.catchupSource,
       catchupDays: r.catchupDays,
+      catchupCorrection: r.catchupCorrection || 0,
+      catchupEnable: r.catchupEnable || '',
       headers: r.headers
     };
     const gkey = r.group + '|' + r.title;

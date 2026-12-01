@@ -160,13 +160,37 @@ function normalizeTuning(saved) {
   return out;
 }
 
+// 播放热路径（预热门槛、readCapped 的分片循环）每次都要问一次调参，
+// 而 read() 是同步 localStorage + JSON.parse，分片一多就是可观的按键/加载延迟。
+// 调参只在设置面板里改，模块内缓存一份，保存后失效即可。
+let cached = null;
+let cachedStore = null;
+
+// 正常浏览器里 localStorage 是稳定单例；一旦它被整体替换（测试逐例换假存储、
+// 页面热重载），说明缓存来源已不可信，重读一次，别把旧存储的调参一直用下去。
+function storeRef() {
+  try {
+    return globalThis.localStorage || null;
+  } catch (e) {
+    return null;
+  }
+}
+
 export function getTuning() {
-  return normalizeTuning(read(KEY, {}) || {});
+  const store = storeRef();
+  if (!cached || store !== cachedStore) {
+    cached = normalizeTuning(read(KEY, {}) || {});
+    cachedStore = store;
+  }
+  // 返回浅拷贝：调用方（设置面板）会就地改这一份再保存，不能让它们改到缓存
+  return { ...cached };
 }
 
 export function saveTuning(obj) {
   const tuning = normalizeTuning(obj);
   write(KEY, tuning);
+  cached = { ...tuning };
+  cachedStore = storeRef();
   return tuning;
 }
 

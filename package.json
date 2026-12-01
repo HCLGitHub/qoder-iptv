@@ -1,6 +1,6 @@
 {
   "name": "webos-iptv-player",
-  "version": "1.1.56",
+  "version": "1.1.62",
   "description": "Open-source M3U/IPTV player for LG webOS TV",
   "type": "module",
   "scripts": {
@@ -10,10 +10,11 @@
     "prebuild": "node scripts/gen-icons.mjs",
     "build": "vite build",
     "preview": "vite preview --port 5174",
-    "package": "npm run build && ares-package dist -o .",
-    "install-tv": "ares-install --device tv ./com.qoder.iptv_1.1.56_all.ipk",
+    "package": "npm run build && npm run check:compat && ares-package dist -o .",
+    "install-tv": "ares-install --device tv ./com.qoder.iptv_1.1.62_all.ipk",
     "launch-tv": "ares-launch --device tv com.qoder.iptv",
-    "test": "node --test scripts/test-i18n.mjs scripts/test-epg-store.mjs scripts/test-range-load.mjs scripts/test-source-manager.mjs scripts/test-startup.mjs scripts/test-warm-gate.mjs scripts/test-dev-proxy.mjs scripts/test-m3u-attrs.mjs scripts/test-channel-menu.mjs scripts/test-catchup-probe.mjs scripts/test-speed.mjs scripts/test-speed-player.mjs scripts/test-req-headers.mjs scripts/test-last-source.mjs scripts/test-epg-name.mjs"
+    "test": "node --test scripts/test-i18n.mjs scripts/test-epg-store.mjs scripts/test-epg-cache.mjs scripts/test-route-key.mjs scripts/test-range-load.mjs scripts/test-source-manager.mjs scripts/test-startup.mjs scripts/test-warm-gate.mjs scripts/test-dev-proxy.mjs scripts/test-m3u-attrs.mjs scripts/test-channel-menu.mjs scripts/test-catchup-probe.mjs scripts/test-speed.mjs scripts/test-speed-player.mjs scripts/test-req-headers.mjs scripts/test-last-source.mjs scripts/test-epg-name.mjs scripts/test-epg-guide.mjs scripts/test-media-option.mjs scripts/test-ts-probe.mjs",
+    "check:compat": "node scripts/check-compat.mjs"
   },
   "dependencies": {
     "hls.js": "^1.5.13"

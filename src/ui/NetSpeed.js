@@ -95,11 +95,25 @@ export class NetSpeed {
     // s±N 到底是清单滑走了（时间墙）还是对齐被改掉了（代码问题）。
     const warm = this._warmLine();
     const startup = this._startupLines();
-    let html = `<div>${top}</div>`;
-    if (phase) html += `<div class="net-phase">${phase}</div>`;
-    if (warm) html += `<div class="net-warm">${warm}</div>`;
-    if (startup) html += startup;
-    this.el.innerHTML = phase || warm || startup ? html : top;
+    const diag = (phase ? `<div class="net-phase">${phase}</div>` : '') +
+      (warm ? `<div class="net-warm">${warm}</div>` : '') + startup;
+    // 结构只建一次，之后每秒只改速度文本；诊断块按内容变化才重建。
+    // （没有 DOM 的测试桩走整串 innerHTML 的回退分支。）
+    if (!this._topEl) {
+      this.el.innerHTML = '<div class="ns-top"></div><div class="ns-diag"></div>';
+      this._topEl = this.el.querySelector ? this.el.querySelector('.ns-top') : null;
+      this._diagEl = this.el.querySelector ? this.el.querySelector('.ns-diag') : null;
+      this._diagHtml = null;
+    }
+    if (this._topEl) {
+      if (this._topEl.textContent !== top) this._topEl.textContent = top;
+      if (this._diagHtml !== diag) {
+        this._diagEl.innerHTML = diag;
+        this._diagHtml = diag;
+      }
+      return;
+    }
+    this.el.innerHTML = top + diag;
   }
 
   _startupLines() {

@@ -17,6 +17,7 @@
 // 同一个 buffer 绝不能喂给两次加载，否则第二次拿到的是空数据。
 
 import { rangeLoad, resetRangeLog } from './rangeLoad.js';
+import { redactUrl, dlog } from '../core/util.js';
 
 // 分片留多久。取值依据：直播窗口只有 6 片左右（约 22 秒），而起播对齐时
 // 超过一轮预热覆盖长度（约 11 秒）的老片会被判定「太旧不对齐」——也就是说
@@ -363,13 +364,11 @@ export function makeCachedFragLoader(Base) {
             waitAge = age;
             waitMs = budgetMs;
           }
-          try {
-            console.log(
-              '[warm] in flight ' + age + 'ms warm~' + Math.round(warmMs || WARM_MS_GUESS) +
-                ' own~' + Math.round(ownMs || OWN_MS_GUESS) + ' → ' +
-                (budgetMs ? 'wait ' + budgetMs + 'ms' : 'take over') + ' ' + context.url
-            );
-          } catch (e) {}
+          dlog(
+            '[warm] in flight ' + age + 'ms warm~' + Math.round(warmMs || WARM_MS_GUESS) +
+              ' own~' + Math.round(ownMs || OWN_MS_GUESS) + ' → ' +
+              (budgetMs ? 'wait ' + budgetMs + 'ms' : 'take over') + ' ' + redactUrl(context.url)
+          );
           if (!budgetMs) {
             // 掐掉它，然后走下面的常规路径自己下。注意要先摘掉 pending，
             // 否则它那条链结束时的清理会晚一步，期间的重入又会走回这条分支。
@@ -389,7 +388,7 @@ export function makeCachedFragLoader(Base) {
               this._waiting = false;
               if (!waitAct) waitAct = giveUp ? 'give' : 'wait';
               if (giveUp) {
-                try { console.log('[warm] give up waiting ' + context.url); } catch (e) {}
+                dlog('[warm] give up waiting ' + redactUrl(context.url));
                 // 结果已经没人要了，它再占着带宽就是纯拖累
                 if (ent.abort) { try { ent.abort(); } catch (e) {} }
               }
@@ -406,16 +405,14 @@ export function makeCachedFragLoader(Base) {
         if (!missLogged) {
           missLogged = true;
           missKind = classifyMiss(context && context.url);
-          try {
-            console.log(
-              '[warm] MISS(' +
-                missKind +
-                ') want=' +
-                (context && context.url) +
-                ' have=' +
-                JSON.stringify([...store.keys()])
-            );
-          } catch (e) {}
+          dlog(
+            '[warm] MISS(' +
+              missKind +
+              ') want=' +
+              redactUrl(context && context.url) +
+              ' have=' +
+              [...store.keys()].map(redactUrl).join(' ')
+          );
         }
         // 缓存没有、也不在预热途中：交给并行分段下载试试。它自己判断适不适用
         // （源不支持 Range、片太小、开关没开都会退回），不适用就是原来的整片下载。
@@ -426,7 +423,7 @@ export function makeCachedFragLoader(Base) {
       const st = this.stats;
       const now = self.performance.now();
       hits++;
-      try { console.log('[warm] HIT ' + context.url); } catch (e) {}
+      dlog('[warm] HIT ' + redactUrl(context.url));
       st.loading.start = now - hit.ms; // 回填预热时的真实耗时，见 putSeg 注释
       st.loading.first = st.loading.start + 1;
       st.loading.end = now;

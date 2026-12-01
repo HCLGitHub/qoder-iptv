@@ -208,7 +208,7 @@ test('scroll events re-anchor the window by scrollTop (mouse wheel path)', () =>
   const list = el.byId['cm-chan-list'];
   list.scrollTop = 2000 * CHAN_ROW_H;
   list._listeners.scroll();
-  assert.equal(menu._winStart, 2000 - 5);
+  assert.equal(menu._winStart, 2000);
   assert.equal(list.children.length, 19);
   // 滚回顶部
   list.scrollTop = 0;
@@ -297,5 +297,34 @@ test('logo column collapses when every visible logo URL has failed to load', () 
   menu.render();
   assert.equal(list.classList.contains('no-logo'), true);
   assert.doesNotMatch(`<div class="logo">${logoHtml({ name: '湖南卫视', logo: urls[0] })}</div>`, /<img/, 'failed URLs are not requested again');
+  menu.close();
+});
+
+test('channel without EPG but with catch-up lists finished hours and plays the focused one', (t) => {
+  const now = new Date(2026, 8, 10, 14, 35, 0).getTime();
+  t.mock.method(Date, 'now', () => now);
+  const { el, menu, channels } = setup();
+  const ch = channels[0];
+  ch.catchup = 'append';
+  ch.catchupDays = 7;
+  const catchups = [];
+  menu.onPlayCatchup = (c, p) => catchups.push({ key: c.key, start: p.start });
+  menu.open(channels, ch.key);
+  menu.handleKey(39); // RIGHT -> 日期栏
+  assert.equal(menu.epgList.length, 14, '00:00~13:00 are the finished hours');
+  assert.ok(menu.epgList.every((p) => p.synthetic));
+  assert.equal(menu.epgIdx, 13, 'today focuses the most recent finished hour');
+  assert.match(el.byId['cm-epg-list'].innerHTML, /class="catchup"/);
+  menu.handleKey(39); // RIGHT -> 节目单栏
+  assert.equal(menu.col, 3);
+  menu.handleKey(13); // OK -> 回看
+  assert.deepEqual(catchups, [{ key: ch.key, start: new Date(2026, 8, 10, 13, 0, 0).getTime() }]);
+  assert.equal(menu.isOpen(), false);
+
+  // 同一位置换成不支持时移的台：没有 EPG 就没有可点的回看行
+  menu.open(channels, channels[1].key);
+  menu.handleKey(39);
+  assert.equal(menu.epgList.length, 0);
+  assert.doesNotMatch(el.byId['cm-epg-list'].innerHTML, /data-role="epg"/);
   menu.close();
 });
